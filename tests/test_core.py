@@ -1441,3 +1441,77 @@ def test_reasoning_think_extraction_and_nvidia_embedding_support() -> None:
 
     r1 = HybridRetriever(chunks, embed_fn=lambda texts: [[1.0, 0.0] for _ in texts])
     assert len(r1.retrieve("port", top_k=1)) == 1
+
+
+def test_timeout_retry_limit_batched_embed_and_per_query_override(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from forgeai.llm import LLMClient
+    from forgeai.schemas import RunBudget
+
+    monkeypatch.setattr("forgeai.llm.time.sleep", lambda _: None)
+
+    # 1. Timeout error ("Request timed out.") retries and succeeds on 2nd attempt
+    class _TimeoutThenOk:
+        def __init__(self, fail_count: int) -> None:
+            self.calls = 0
+            self.fail_count = fail_count
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if self.calls <= self.fail_count:
+                raise RuntimeError("Request timed out.")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+                usage=SimpleNamespace(total_tokens=10),
+            )
+
+    llm_ok = LLMClient(budget=RunBudget(max_tokens=10000))
+    ok_comp = _TimeoutThenOk(fail_count=1)
+    llm_ok.client = SimpleNamespace(chat=SimpleNamespace(completions=ok_comp))
+    msg, tokens, _ = llm_ok.chat([{"role": "user", "content": "hi"}])
+    assert msg.content == "ok" and tokens == 10 and ok_comp.calls == 2
+
+    # 2. Persistent timeouts stop after 2 retries (3 total calls)
+    llm_fail = LLMClient(budget=RunBudget(max_tokens=10000))
+    fail_comp = _TimeoutThenOk(fail_count=5)
+    llm_fail.client = SimpleNamespace(chat=SimpleNamespace(completions=fail_comp))
+    with pytest.raises(RuntimeError, match="Request timed out"):
+        llm_fail.chat([{"role": "user", "content": "hi"}])
+    assert fail_comp.calls == 3
+
+    # 3. Batched embeddings (130 items -> 64, 64, 2)
+    batch_sizes: list[int] = []
+
+    class _BatchedEmbeddings:
+        def create(self, **kwargs):
+            batch_sizes.append(len(kwargs["input"]))
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[0.5, 0.5]) for _ in kwargs["input"]],
+                usage=SimpleNamespace(total_tokens=len(kwargs["input"])),
+            )
+
+    llm_ok.client = SimpleNamespace(embeddings=_BatchedEmbeddings())
+    vecs = llm_ok.embed([f"doc {i}" for i in range(130)], model="baai/bge-m3")
+    assert vecs is not None and len(vecs) == 130
+    assert batch_sizes == [64, 64, 2]
+    assert llm_ok.budget.tokens_used == 10 + 130
+
+    # 4. Cached retriever with _embed_fn = None accepts per-query embed_fn override
+    chunks = [
+        DocumentChunk(chunk_id="c1", filename="doc1.md", page_or_row="1", text="alpha topic"),
+        DocumentChunk(chunk_id="c2", filename="doc2.md", page_or_row="1", text="beta topic"),
+    ]
+    cached_ret = HybridRetriever(
+        chunks,
+        embed_fn=lambda texts, input_type="passage": [[1.0, 0.0] if "alpha" in t else [0.0, 1.0] for t in texts],
+    )
+    cached_ret._embed_fn = None
+    hits = cached_ret.retrieve(
+        "unrelated wording",
+        top_k=1,
+        embed_fn=lambda texts, input_type="query": [[1.0, 0.0] for _ in texts],
+    )
+    assert hits[0].filename == "doc1.md"

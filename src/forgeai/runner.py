@@ -110,11 +110,25 @@ class GenericAgentRunner:
     ) -> AgentTrace:
         """Answer a single user query using retrieval + only the configured tools."""
         t0 = time.perf_counter()
-        retrieved = self.retriever.retrieve(
-            query=question,
-            top_k=self.config.retrieval_config.top_k,
-            mode=self.config.retrieval_config.retrieval_mode,
+        query_embed_fn = (
+            self.llm.embed
+            if getattr(self.retriever, "_dense_matrix", None) is not None
+            and getattr(self.llm, "client", None) is not None
+            else None
         )
+        if query_embed_fn is not None:
+            retrieved = self.retriever.retrieve(
+                query=question,
+                top_k=self.config.retrieval_config.top_k,
+                mode=self.config.retrieval_config.retrieval_mode,
+                embed_fn=query_embed_fn,
+            )
+        else:
+            retrieved = self.retriever.retrieve(
+                query=question,
+                top_k=self.config.retrieval_config.top_k,
+                mode=self.config.retrieval_config.retrieval_mode,
+            )
 
         context_blocks = [
             f"[Source: {c.filename} | {c.page_or_row}]\n{c.text}" for c in retrieved

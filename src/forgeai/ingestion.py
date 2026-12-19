@@ -727,6 +727,7 @@ class HybridRetriever:
         query: str,
         top_k: int = 4,
         mode: Literal["hybrid", "bm25", "tfidf"] = "hybrid",
+        embed_fn: Optional[Callable[..., Optional[list[list[float]]]]] = None,
     ) -> list[DocumentChunk]:
         if not self.chunks:
             return []
@@ -739,7 +740,8 @@ class HybridRetriever:
         if self._bm25 is not None:
             order = np.argsort(bm25_scores)[::-1]
             for rank, idx in enumerate(order):
-                bm25_ranks[int(idx)] = rank
+                if bm25_scores[idx] > 0:
+                    bm25_ranks[int(idx)] = rank
 
         tfidf_ranks: dict[int, int] = {}
         if self._tfidf_matrix is not None:
@@ -747,12 +749,14 @@ class HybridRetriever:
             sims = cosine_similarity(q_vec, self._tfidf_matrix).ravel()
             order = np.argsort(sims)[::-1]
             for rank, idx in enumerate(order):
-                tfidf_ranks[int(idx)] = rank
+                if sims[idx] > 0:
+                    tfidf_ranks[int(idx)] = rank
 
         dense_ranks: dict[int, int] = {}
-        if mode == "hybrid" and self._dense_matrix is not None and self._embed_fn is not None:
+        active_embed_fn = embed_fn or self._embed_fn
+        if mode == "hybrid" and self._dense_matrix is not None and active_embed_fn is not None:
             try:
-                q_vecs = _call_embed_fn(self._embed_fn, [query], input_type="query")
+                q_vecs = _call_embed_fn(active_embed_fn, [query], input_type="query")
                 if q_vecs and len(q_vecs) == 1:
                     q_arr = np.asarray(q_vecs[0], dtype=np.float32)
                     q_norm = float(np.linalg.norm(q_arr))

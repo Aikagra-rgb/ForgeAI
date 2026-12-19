@@ -150,6 +150,7 @@ class LLMClient:
             kwargs["response_format"] = {"type": "json_object"}
 
         resp = None
+        timeout_retries = 0
         for attempt in range(6):
             try:
                 resp = self.client.chat.completions.create(**kwargs)
@@ -168,9 +169,17 @@ class LLMClient:
                     kwargs.pop("tools", None)
                     kwargs.pop("tool_choice", None)
                     continue
+                is_timeout = ("timeout" in err_str) or ("timed out" in err_str)
+                if is_timeout:
+                    if timeout_retries < 2 and attempt < 5:
+                        wait_s = min(8.0, 2.0 * (2**timeout_retries))
+                        timeout_retries += 1
+                        time.sleep(wait_s)
+                        continue
+                    raise
                 is_transient = any(
                     tok in err_str
-                    for tok in ("429", "rate limit", "too many requests", "timeout", "502", "503", "504", "connection")
+                    for tok in ("429", "rate limit", "too many requests", "502", "503", "504", "connection")
                 )
                 if is_transient and attempt < 5:
                     wait_s = min(30.0, 2.0 * (2**attempt))
@@ -198,33 +207,46 @@ class LLMClient:
         texts: list[str],
         model: Optional[str] = None,
         input_type: Optional[str] = None,
+        batch_size: Optional[int] = None,
     ) -> Optional[list[list[float]]]:
-        """Compute dense embeddings via OpenAI-compatible /embeddings if configured."""
+        """Compute batched dense embeddings via OpenAI-compatible /embeddings if configured."""
         embed_model = (model or os.getenv("FORGEAI_EMBEDDING_MODEL", "")).strip()
         if not embed_model or not texts or getattr(self, "client", None) is None:
             return None
-        kwargs: dict[str, Any] = {"model": embed_model, "input": texts}
-        if input_type and embed_model.lower().startswith("nvidia/"):
-            kwargs["extra_body"] = {"input_type": input_type, "truncate": "END"}
+
+        chunk_batch = max(
+            1,
+            batch_size if batch_size is not None else int(os.getenv("FORGEAI_EMBEDDING_BATCH_SIZE", "64")),
+        )
+        all_vectors: list[list[float]] = []
+
         try:
-            self.check_budget()
-            t0 = time.perf_counter()
-            try:
-                resp = self.client.embeddings.create(**kwargs)
-            except BudgetExceededError:
-                raise
-            except Exception:
-                if "extra_body" not in kwargs:
+            for start in range(0, len(texts), chunk_batch):
+                batch = texts[start : start + chunk_batch]
+                kwargs: dict[str, Any] = {"model": embed_model, "input": batch}
+                if input_type and embed_model.lower().startswith("nvidia/"):
+                    kwargs["extra_body"] = {"input_type": input_type, "truncate": "END"}
+                self.check_budget()
+                t0 = time.perf_counter()
+                try:
+                    resp = self.client.embeddings.create(**kwargs)
+                except BudgetExceededError:
                     raise
-                kwargs.pop("extra_body", None)
-                resp = self.client.embeddings.create(**kwargs)
-            elapsed_s = time.perf_counter() - t0
-            tokens = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
-            with self._lock_ctx():
-                self.budget.tokens_used += tokens
-                self.budget.latency_seconds += elapsed_s
-            vectors = [list(item.embedding) for item in resp.data]
-            return vectors if len(vectors) == len(texts) else None
+                except Exception:
+                    if "extra_body" not in kwargs:
+                        raise
+                    kwargs.pop("extra_body", None)
+                    resp = self.client.embeddings.create(**kwargs)
+                elapsed_s = time.perf_counter() - t0
+                tokens = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
+                with self._lock_ctx():
+                    self.budget.tokens_used += tokens
+                    self.budget.latency_seconds += elapsed_s
+                batch_vectors = [list(item.embedding) for item in resp.data]
+                if len(batch_vectors) != len(batch):
+                    return None
+                all_vectors.extend(batch_vectors)
+            return all_vectors if len(all_vectors) == len(texts) else None
         except BudgetExceededError:
             raise
         except Exception:

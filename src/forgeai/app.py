@@ -45,6 +45,7 @@ for _secret_key in (
     "FORGEAI_JUDGE_BASE_URL",
     "FORGEAI_JUDGE_API_KEY",
     "FORGEAI_EMBEDDING_MODEL",
+    "FORGEAI_EMBEDDING_BATCH_SIZE",
     "FORGEAI_HOSTED_MODE",
     "FORGEAI_MAX_SESSION_BUILDS",
 ):
@@ -62,10 +63,24 @@ def _get_cached_index(
     chunk_size: int,
     chunk_overlap: int,
     docs_sig: tuple[tuple[str, int], ...],
+    embed_model: str = "",
+    embed_base_url: str = "",
 ) -> tuple[list[DocumentChunk], HybridRetriever]:
-    """Cache document chunks and BM25/TF-IDF index across chat turns without sharing RunBudget."""
+    """Cache document chunks and retrieval index across chat turns without retaining LLMClient."""
     del docs_sig
     chunks = chunk_corpus(docs_dir=docs_dir, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    if embed_model:
+        temp_llm = LLMClient(base_url=embed_base_url or None, enforce_budget=False)
+        retriever = HybridRetriever(
+            chunks,
+            embed_fn=lambda texts, input_type="passage": temp_llm.embed(
+                texts,
+                model=embed_model,
+                input_type=input_type,
+            ),
+        )
+        retriever._embed_fn = None
+        return chunks, retriever
     return chunks, HybridRetriever(chunks)
 
 
@@ -496,7 +511,8 @@ def main() -> None:
                 resolved_docs_dir = _resolve_user_path(chat_docs_dir, must_exist=True)
                 cfg = AgentConfig.model_validate_json(cfg_file.read_text(encoding="utf-8"))
                 chat_llm = _make_llm_client(enforce_budget=False)
-                if os.getenv("FORGEAI_EMBEDDING_MODEL", "").strip():
+                embed_model = os.getenv("FORGEAI_EMBEDDING_MODEL", "").strip()
+                if embed_model and override_key:
                     runner = GenericAgentRunner(
                         config=cfg,
                         docs_dir=str(resolved_docs_dir),
@@ -508,6 +524,8 @@ def main() -> None:
                         chunk_size=cfg.retrieval_config.chunk_size,
                         chunk_overlap=cfg.retrieval_config.chunk_overlap,
                         docs_sig=docs_signature(str(resolved_docs_dir)),
+                        embed_model=embed_model,
+                        embed_base_url=override_url or os.getenv("FORGEAI_BASE_URL", ""),
                     )
                     runner = GenericAgentRunner(
                         config=cfg,
