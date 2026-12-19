@@ -219,11 +219,15 @@ class GenericAgentRunner:
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         cited = _extract_cited_sources(final_answer, retrieved)
+        normalized_retrieved = [
+            c if isinstance(c, DocumentChunk) else DocumentChunk.model_validate(c.model_dump())
+            for c in retrieved
+        ]
 
         return AgentTrace(
             question=question,
             answer=final_answer,
-            retrieved_chunks=retrieved,
+            retrieved_chunks=normalized_retrieved,
             tool_calls=tool_traces,
             cited_sources=cited,
             latency_ms=latency_ms,

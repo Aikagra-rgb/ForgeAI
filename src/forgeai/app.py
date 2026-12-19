@@ -520,14 +520,18 @@ def main() -> None:
                         llm=chat_llm,
                     )
                 else:
-                    chunks, retriever = _get_cached_index(
-                        docs_dir=str(resolved_docs_dir),
-                        chunk_size=cfg.retrieval_config.chunk_size,
-                        chunk_overlap=cfg.retrieval_config.chunk_overlap,
-                        docs_sig=docs_signature(str(resolved_docs_dir)),
-                        embed_model=embed_model,
-                        embed_base_url=override_url or os.getenv("FORGEAI_BASE_URL", ""),
-                    )
+                    cache_args = {
+                        "docs_dir": str(resolved_docs_dir),
+                        "chunk_size": cfg.retrieval_config.chunk_size,
+                        "chunk_overlap": cfg.retrieval_config.chunk_overlap,
+                        "docs_sig": docs_signature(str(resolved_docs_dir)),
+                        "embed_model": embed_model,
+                        "embed_base_url": override_url or os.getenv("FORGEAI_BASE_URL", ""),
+                    }
+                    chunks, retriever = _get_cached_index(**cache_args)
+                    if chunks and not isinstance(chunks[0], DocumentChunk):
+                        _get_cached_index.clear()
+                        chunks, retriever = _get_cached_index(**cache_args)
                     runner = GenericAgentRunner(
                         config=cfg,
                         docs_dir=str(resolved_docs_dir),

@@ -1553,3 +1553,61 @@ def test_nemotron_disable_thinking_and_fallback(monkeypatch) -> None:
     assert len(calls) == 2
     assert calls[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
     assert "extra_body" not in calls[1]
+
+
+def test_runner_normalizes_reloaded_document_chunk(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel
+
+    from forgeai.llm import LLMClient
+    from forgeai.runner import GenericAgentRunner
+    from forgeai.schemas import AgentConfig, OutputContract, RetrievalConfig, RunBudget, SystemPromptSections
+
+    class _StaleDocumentChunk(BaseModel):
+        chunk_id: str
+        filename: str
+        page_or_row: str
+        text: str
+
+    stale_chunk = _StaleDocumentChunk(
+        chunk_id="policy.md::sec::c0",
+        filename="policy.md",
+        page_or_row="chunk 1",
+        text="Eligible employees get 12 weeks of leave.",
+    )
+    assert not isinstance(stale_chunk, DocumentChunk)
+
+    class _StaleRetriever:
+        chunks = [stale_chunk]
+
+        def retrieve(self, query, top_k=4, mode="hybrid"):
+            return [stale_chunk]
+
+    class _StaticLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            return SimpleNamespace(content="12 weeks [Source: policy.md].", tool_calls=None), 15, 5.0
+
+    cfg = AgentConfig(
+        agent_name="ReloadTest",
+        description="Test",
+        system_prompt=SystemPromptSections(role="r", instructions="i", guardrails="g", refusal_policy="p"),
+        retrieval_config=RetrievalConfig(),
+        output_contract=OutputContract(),
+    )
+    runner = GenericAgentRunner(
+        config=cfg,
+        docs_dir=str(tmp_path),
+        llm=_StaticLLM(),
+        chunks=[stale_chunk],  # type: ignore[list-item]
+        retriever=_StaleRetriever(),  # type: ignore[arg-type]
+    )
+    trace = runner.run("How many weeks?")
+    assert len(trace.retrieved_chunks) == 1
+    assert isinstance(trace.retrieved_chunks[0], DocumentChunk)
+    assert trace.retrieved_chunks[0].filename == "policy.md"
