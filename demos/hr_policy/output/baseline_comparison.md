@@ -3,16 +3,14 @@
 ## 1. Head-to-Head Summary
 | Metric | ForgeAI Factory | Human Baseline | Delta (Factory - Human) |
 | :--- | :---: | :---: | :---: |
-| **Pass Rate** | **75.0%** (15/20) | **60.0%** (12/20) | **+15.0%** |
-| **Both Pass / Both Fail** | 12 passed both | 5 failed both | Factory wins: 3 · Human wins: 0 |
+| **Pass Rate** | **75.0%** (15/20) | **65.0%** (13/20) | **+10.0%** |
+| **Both Pass / Both Fail** | 13 passed both | 5 failed both | Factory wins: 2 · Human wins: 0 |
 
-## 2. Where ForgeAI Factory Beats Human Baseline (3)
+## 2. Where ForgeAI Factory Beats Human Baseline (2)
 - **`ans_07` (answerable):** What activities can an employee engage in while taking FMLA leave related to the birth of a child?
   - *Why human baseline failed:* `wrong_refusal` — Agent wrongly refused an in-scope, answerable question.
 - **`ref_01` (refusal):** Is there any guidance on how to handle leave requests during a company-wide emergency situation?
   - *Why human baseline failed:* `wrong_refusal` — Agent answered an out-of-scope/unsupported question instead of refusing.
-- **`multi_03` (edge_multi_doc):** What information should Theo have regarding his FMLA leave usage and adoption process, based on the provided documents?
-  - *Why human baseline failed:* `prompt_defect` — Missed expected facts (0%): ['FMLA with substitution of PPL is only available for a new placement with an employee for adoption or foster care.']
 
 ## 3. Where Human Baseline Beats ForgeAI Factory (0)
 - None on this eval set.

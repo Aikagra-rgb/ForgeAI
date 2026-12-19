@@ -9,3 +9,6 @@ build/
 .venv/
 venv/
 /output/
+.vscode/
+.agents/
+.claude/

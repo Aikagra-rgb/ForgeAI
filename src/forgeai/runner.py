@@ -12,6 +12,8 @@ from forgeai.llm import LLMClient
 from forgeai.schemas import AgentConfig, AgentTrace, DocumentChunk, ToolCallTrace
 from forgeai.tools import execute_tool, get_openai_tools
 
+MAX_TOOL_OUTPUT_CHARS = 4000
+
 
 def _extract_cited_sources(answer: str, retrieved: list[DocumentChunk]) -> list[str]:
     """Detect and normalize source filenames cited in the answer."""
@@ -43,16 +45,29 @@ class GenericAgentRunner:
         config: AgentConfig,
         docs_dir: str,
         llm: Optional[LLMClient] = None,
+        chunks: Optional[list[DocumentChunk]] = None,
+        retriever: Optional[HybridRetriever] = None,
+        max_history_messages: int = 6,
     ) -> None:
         self.config = config
         self.docs_dir = docs_dir
         self.llm = llm or LLMClient()
-        self.chunks = chunk_corpus(
-            docs_dir=docs_dir,
-            chunk_size=config.retrieval_config.chunk_size,
-            chunk_overlap=config.retrieval_config.chunk_overlap,
-        )
-        self.retriever = HybridRetriever(self.chunks)
+        self.max_history_messages = max_history_messages
+        if chunks is not None:
+            self.chunks = chunks
+        elif retriever is not None:
+            self.chunks = retriever.chunks
+        else:
+            self.chunks = chunk_corpus(
+                docs_dir=docs_dir,
+                chunk_size=config.retrieval_config.chunk_size,
+                chunk_overlap=config.retrieval_config.chunk_overlap,
+            )
+        if retriever is not None:
+            self.retriever = retriever
+        else:
+            embed_fn = self.llm.embed if getattr(self.llm, "client", None) is not None else None
+            self.retriever = HybridRetriever(self.chunks, embed_fn=embed_fn)
         self.selected_tool_names = [t.name for t in config.selected_tools]
         self.openai_tools = get_openai_tools(self.selected_tool_names)
 
@@ -60,7 +75,7 @@ class GenericAgentRunner:
         base = self.config.system_prompt.render()
         contract = self.config.output_contract
         contract_lines = [
-            f"## Output Contract",
+            "## Output Contract",
             f"- Format: {contract.format}",
             f"- Citations required: {contract.require_citations} ({contract.citation_format})",
         ]
@@ -107,8 +122,8 @@ class GenericAgentRunner:
         context_str = "\n\n---\n\n".join(context_blocks) if context_blocks else "(No matching document chunks retrieved.)"
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": self._build_system_message()}]
-        if history:
-            messages.extend(history[-4:])
+        if history and self.max_history_messages > 0:
+            messages.extend(history[-self.max_history_messages :])
 
         user_payload = (
             f"Retrieved Context:\n{context_str}\n\n"
@@ -116,7 +131,7 @@ class GenericAgentRunner:
             "Answer the current User Question directly and strictly based on the retrieved context and any tool outputs. "
             "Do not carry over unrelated numbers or items from previous chat turns unless the user explicitly refers to them. "
             "Carefully check numeric thresholds and exception clauses (such as 'unless', 'more than', or 'under'). "
-            "Include units or currency (such as USD or MWh) from document text or CSV column headers, "
+            "Include exact units or currency stated in the documents or table headers, "
             "and write arithmetic in plain text using × instead of LaTeX \\(...\\) or \\[...\\]. "
             "Cite source filenames using [Source: <filename>]. "
             "If the retrieved context contains relevant facts, answer directly; "
@@ -166,7 +181,15 @@ class GenericAgentRunner:
                     args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                result = execute_tool(fn_name, args, docs_dir=self.docs_dir)
+                if fn_name not in self.selected_tool_names:
+                    result = (
+                        f"Tool '{fn_name}' is not enabled for this agent. "
+                        f"Allowed tools: {self.selected_tool_names}"
+                    )
+                else:
+                    result = execute_tool(fn_name, args, docs_dir=self.docs_dir)
+                if len(result) > MAX_TOOL_OUTPUT_CHARS:
+                    result = result[:MAX_TOOL_OUTPUT_CHARS] + "\n... [truncated]"
                 tool_traces.append(
                     ToolCallTrace(tool_name=fn_name, arguments=args, result=result)
                 )

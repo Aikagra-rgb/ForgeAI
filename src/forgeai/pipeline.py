@@ -13,10 +13,10 @@ from forgeai.interviewer import run_intake_interview
 from forgeai.llm import LLMClient
 from forgeai.optimizer import evaluate_agent, run_optimization_loop
 from forgeai.reporter import (
-    build_requirement_coverage,
     build_baseline_comparison_report,
     build_honest_report,
     build_regression_report,
+    build_requirement_coverage,
 )
 from forgeai.schemas import AgentConfig, EvalSet, RequirementsDoc, Scorecard
 
@@ -94,6 +94,7 @@ def run_factory(
     requirements_override: Optional[RequirementsDoc] = None,
     progress_fn: Optional[Callable[[str], None]] = None,
     progress_bar_fn: Optional[Callable[[float, str], None]] = None,
+    max_workers: Optional[int] = None,
 ) -> tuple[AgentConfig, Scorecard, Path]:
     """Run the complete ForgeAI pipeline and persist all artifacts to output_dir."""
     log = progress_fn or (lambda msg: None)
@@ -132,6 +133,8 @@ def run_factory(
         docs_dir=docs_dir,
         llm=client,
         min_cases=min_eval_cases,
+        selected_tools=[t.name for t in base_config.selected_tools],
+        max_workers=max_workers,
     )
     _write_json(out / "eval_set_raw.json", raw_eval_set)
     _write_json(out / "eval_set.json", eval_set)
@@ -163,6 +166,7 @@ def run_factory(
                     _cs + _csp * (i / max(1, n)),
                     f"Prompt Tournament — Candidate {_idx}/{total_cands}: case {i}/{n} ({cid})",
                 ),
+                max_workers=max_workers,
             )
             score = sum(1 for r in res if r.passed) / max(1, len(res))
             rows.append(f"- Candidate {idx}: {score:.1%} on {len(subset.cases)}-case tournament slice")
@@ -185,6 +189,7 @@ def run_factory(
             min(0.95, opt_start + opt_span * frac),
             f"Stage 5/6: {msg}",
         ),
+        max_workers=max_workers,
     )
     _write_json(out / "agent_config.json", final_config)
     _write_json(out / "scorecard.json", scorecard)
@@ -214,6 +219,7 @@ def run_regression(
     artifacts_dir: str,
     llm: Optional[LLMClient] = None,
     progress_bar_fn: Optional[Callable[[float, str], None]] = None,
+    max_workers: Optional[int] = None,
 ) -> Scorecard:
     """Stretch Goal: Re-evaluate regenerated agent against existing eval_set.json after doc changes."""
     bar = progress_bar_fn or (lambda pct, msg: None)
@@ -236,6 +242,7 @@ def run_regression(
             0.35 + 0.60 * (i / max(1, n)),
             f"Regression eval: case {i}/{n} ({cid})",
         ),
+        max_workers=max_workers,
     )
 
     passed = sum(1 for r in results if r.passed)
@@ -273,6 +280,7 @@ def run_baseline_comparison(
     artifacts_dir: str,
     llm: Optional[LLMClient] = None,
     progress_bar_fn: Optional[Callable[[float, str], None]] = None,
+    max_workers: Optional[int] = None,
 ) -> tuple[Scorecard, Scorecard, Path]:
     """Stretch Goal: Evaluate a hand-written human baseline config on the exact same eval_set.json."""
     bar = progress_bar_fn or (lambda pct, msg: None)
@@ -287,7 +295,7 @@ def run_baseline_comparison(
         factory_sc = Scorecard.model_validate_json(factory_scorecard_path.read_text(encoding="utf-8"))
     else:
         factory_cfg = AgentConfig.model_validate_json((art / "agent_config.json").read_text(encoding="utf-8"))
-        fac_results = evaluate_agent(factory_cfg, eval_set, docs_dir, client)
+        fac_results = evaluate_agent(factory_cfg, eval_set, docs_dir, client, max_workers=max_workers)
         fac_passed = sum(1 for r in fac_results if r.passed)
         fac_rate = fac_passed / max(1, len(fac_results))
         factory_sc = Scorecard(
@@ -312,6 +320,7 @@ def run_baseline_comparison(
             0.15 + 0.80 * (i / max(1, n)),
             f"Human baseline eval: case {i}/{n} ({cid})",
         ),
+        max_workers=max_workers,
     )
     hum_passed = sum(1 for r in hum_results if r.passed)
     hum_rate = hum_passed / max(1, len(hum_results))

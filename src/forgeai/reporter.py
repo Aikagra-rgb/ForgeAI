@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import re
+from collections import Counter
 from typing import Optional
 
 from forgeai.schemas import (
@@ -11,9 +11,9 @@ from forgeai.schemas import (
     CoverageMatrix,
     EvalSet,
     EvalValidationReport,
+    RequirementCoverage,
     RequirementsDoc,
     Scorecard,
-    RequirementCoverage,
 )
 
 
@@ -42,7 +42,11 @@ def build_requirement_coverage(
         for cid, (case, case_terms) in eval_index.items():
             if case.should_refuse != expect_refusal:
                 continue
-            if terms and len(terms & case_terms) / len(terms) >= 0.34:
+            tool_match = (
+                kind == "tool_capability"
+                and any(t.lower() in topic.lower() for t in case.expected_tools)
+            )
+            if tool_match or (terms and len(terms & case_terms) / len(terms) >= 0.34):
                 matches.append(cid)
                 doc_sources.update(case.expected_source_docs)
         tool_sources = [f"tool:{t.name}" for t in config.selected_tools if t.name in topic.lower()]
@@ -110,6 +114,8 @@ def build_honest_report(
                 f"- **Cases Regenerated:** {eval_validation.cases_regenerated}",
             ]
         )
+        if eval_validation.fallback_facts_used > 0:
+            lines.append(f"- **Fallback Verbatim Facts Used:** {eval_validation.fallback_facts_used}")
 
     if coverage_matrix is not None:
         lines.extend(["", "## Requirement Coverage Map (Heuristic)",
@@ -238,7 +244,6 @@ def build_baseline_comparison_report(
     eval_set: EvalSet,
 ) -> str:
     """Generate an honest Factory vs. Human Baseline evaluation report."""
-    case_map = {c.id: c for c in eval_set.cases}
     fac_by_id = {r.case_id: r for r in factory_scorecard.final_results}
     hum_by_id = {r.case_id: r for r in baseline_scorecard.final_results}
 

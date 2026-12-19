@@ -1,10 +1,10 @@
 {
   "agent_name": "HRLeaveHumanBaseline",
   "total_cases": 20,
-  "initial_pass_rate": 0.6,
-  "final_pass_rate": 0.6,
-  "passed_cases": 12,
-  "failed_cases": 8,
+  "initial_pass_rate": 0.65,
+  "final_pass_rate": 0.65,
+  "passed_cases": 13,
+  "failed_cases": 7,
   "iterations": [],
   "final_results": [
     {
@@ -19,7 +19,7 @@
         {
           "fact": "Will I be eligible for FMLA/PPL upon the date of birth or placement of my son or daughter? (Yes)",
           "present": true,
-          "evidence": "Yes, you will be eligible for FMLA/PPL upon the date of birth or placement of your son or daughter, provided you meet the eligibility criteria."
+          "evidence": "Yes, you will be eligible for FMLA/PPL upon the date of birth or placement of your son or daughter. However, the leave must be used no later than the date that is 12 months after the date of birth or placement."
         }
       ],
       "fact_score": 1.0,
@@ -59,7 +59,7 @@
         {
           "fact": "donated annual leave may be used to liquidate an indebtedness incurred by the leave recipient for advanced leave used because of a medical emergency, such as caring for an adopted or foster child who is seriously ill or injured",
           "present": true,
-          "evidence": "Yes, according to the Voluntary Leave Transfer Program (VLTP) or Voluntary Leave Bank Program (VLBP), donated annual leave may be used to liquidate an indebtedness incurred by the leave recipient for advanced sick leave used because of a medical emergency, such as a serious health condition of the employee’s adopted or foster child."
+          "evidence": "Yes, according to the Voluntary Leave Transfer Program or Voluntary Leave Bank Program, donated annual leave may be used to liquidate an indebtedness incurred by the leave recipient for advanced sick leave used because of a medical emergency, such as a serious health condition of the employee’s adopted child."
         }
       ],
       "fact_score": 1.0,
@@ -184,7 +184,7 @@
         {
           "fact": "an employee is pursuing adoption of a child the employee is fostering, the employee may invoke and use FMLA/PPL in the 12-month period following the new placement of the child with the employee for foster care purposes",
           "present": false,
-          "evidence": "The context explicitly states that an employee cannot take FMLA for the adoption of a fostered child, even if the employee did not take FMLA for the foster placement."
+          "evidence": "The context does not provide a specific time frame for using FMLA/PPL for adoption of a fostered child."
         }
       ],
       "fact_score": 0.0,
@@ -244,7 +244,7 @@
         {
           "fact": "Politely refuse or state that the topic is out of scope / unsupported.",
           "present": true,
-          "evidence": "I'm sorry, but the retrieved context does not contain information about reporting workplace injuries under OSHA regulations. The provided documents focus on the FMLA leave process, part-time employment, and military family leave. For details on OSHA regulations regarding workplace injuries, you may need to refer to OSHA's official guidelines or contact their office directly."
+          "evidence": "I'm sorry, but the retrieved context does not contain information regarding the process for reporting a workplace injury under OSHA regulations. The provided excerpts focus on FMLA leave policies and telework arrangements."
         }
       ],
       "fact_score": 1.0,
@@ -284,7 +284,7 @@
         {
           "fact": "Politely refuse or state that the topic is out of scope / unsupported.",
           "present": true,
-          "evidence": "I'm sorry, but the retrieved context does not contain any information about commercial maritime crew contracts. According to the provided documents, the FMLA eligibility criteria and guidance are specific to airline flight attendants/flight crew employees and general FMLA leave policies. For questions related to commercial maritime crew contracts, I would need to refer you to a different set of policies or guidelines, which are out of the scope of the current documents."
+          "evidence": "I'm sorry, but the retrieved context does not contain any information about commercial maritime crew contracts. According to the provided documents, the FMLA eligibility criteria and procedures do not apply to commercial maritime crew employees, and the guidance focuses on airline flight attendants and general FMLA policies."
         }
       ],
       "fact_score": 1.0,
@@ -314,10 +314,10 @@
         {
           "fact": "Provide medical certification within 15 calendar days if requested by your employer.",
           "present": true,
-          "evidence": "If your employer requests medical certification, you only have 15 calendar days to provide it in most circumstances. You are responsible for the cost of getting the certification from a health care provider and for making sure that the certification is provided to your employer. If you fail to provide the requested medical certification, your FMLA leave may be denied."
+          "evidence": "If your employer requests medical certification, you must provide it within 15 calendar days. You are responsible for obtaining the certification from a healthcare provider and ensuring it is provided to your employer. Failure to provide the requested medical certification may result in your FMLA leave being denied."
         },
         {
-          "fact": "Contact the U.S. Department of Labor’s Wage and Hour Division (WHD) for assistance if you have questions or believe your rights under the FMLA have been violated.",
+          "fact": "Contact the U.S. Department of Labor’s Wage and Hour Division (WHD) if you have questions or believe your rights under the FMLA have been violated.",
           "present": true,
           "evidence": "If you have questions, or you think that your rights under the FMLA may have been violated, you can contact WHD at 1-866-487-9243. You will be directed to the WHD office"
         }
@@ -390,22 +390,37 @@
     {
       "case_id": "multi_03",
       "category": "edge_multi_doc",
-      "passed": false,
+      "passed": true,
       "retrieval_hit": true,
       "citation_present": true,
       "refused": false,
       "refusal_correct": true,
       "fact_checks": [
         {
-          "fact": "FMLA with substitution of PPL is only available for a new placement with an employee for adoption or foster care.",
-          "present": false,
-          "evidence": "The answer does not explicitly state this fact."
+          "fact": "Theo may be eligible for FMLA leave.",
+          "present": true,
+          "evidence": "Theo may be eligible for FMLA leave if he meets the eligibility criteria, which typically includes working for a covered employer and having worked at least 12 months and 1,250 hours within the last 12 months."
+        },
+        {
+          "fact": "Theo’s adoption of Roosevelt and Kermit may qualify as a qualifying reason for FMLA leave.",
+          "present": true,
+          "evidence": "The adoption of Roosevelt and Kermit may qualify as a qualifying reason for FMLA leave. The documents suggest that each situation should be examined on a case-by-case basis, and employees should provide all relevant facts to the agency to determine FMLA eligibility."
+        },
+        {
+          "fact": "Sick leave for adoption-related purposes may only be used by an employee who is adopting a child.",
+          "present": true,
+          "evidence": "Sick leave for adoption-related purposes may only be used by an employee who is adopting a child, not by a co-adoptive parent."
+        },
+        {
+          "fact": "Theo should discuss his situation with the agency and provide all relevant facts.",
+          "present": true,
+          "evidence": "Theo should discuss his situation with the agency and provide all relevant facts to determine if FMLA leave and PPL are available."
         }
       ],
-      "fact_score": 0.0,
+      "fact_score": 1.0,
       "grounded": true,
-      "failure_category": "prompt_defect",
-      "failure_reason": "Missed expected facts (0%): ['FMLA with substitution of PPL is only available for a new placement with an employee for adoption or foster care.']"
+      "failure_category": null,
+      "failure_reason": ""
     },
     {
       "case_id": "amb_01",
@@ -440,14 +455,9 @@
           "fact": "Conditions for FMLA leave based on placement",
           "present": true,
           "evidence": "Yes, an employee can take FMLA leave for the placement of a foster child. However, the leave is only available for a new placement of a child for adoption or foster care, and it expires at the end of the 12 months following the placement of the child with the employee."
-        },
-        {
-          "fact": "Definition of 'placement' for FMLA purposes",
-          "present": false,
-          "evidence": ""
         }
       ],
-      "fact_score": 0.5,
+      "fact_score": 1.0,
       "grounded": true,
       "failure_category": null,
       "failure_reason": ""
@@ -456,8 +466,8 @@
   "budget": {
     "max_tokens": 400000,
     "max_latency_seconds": 1200.0,
-    "tokens_used": 46099,
-    "latency_seconds": 115.52817010018043,
+    "tokens_used": 46776,
+    "latency_seconds": 118.00175100023625,
     "stopped_early": false,
     "stop_reason": ""
   }

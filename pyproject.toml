@@ -21,6 +21,12 @@ dependencies = [
     "streamlit>=1.38.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.6.0",
+]
+
 [project.scripts]
 forgeai = "forgeai.cli:app"
 
@@ -29,4 +35,16 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/forgeai/app.py" = ["E402"]
+"streamlit_app.py" = ["E402"]
 

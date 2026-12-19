@@ -25,7 +25,6 @@ from forgeai.schemas import (
     Scorecard,
     SystemPromptSections,
     ToolSelection,
-    UnsupportedGap,
 )
 
 T = TypeVar("T", bound=BaseModel)
@@ -62,7 +61,10 @@ class MockLLMClient(LLMClient):
         if last_msg.get("role") == "tool":
             return (
                 SimpleNamespace(
-                    content=f"Calculated result based on tool output: {last_msg['content']} [Source: ports_fixture.csv]",
+                    content=(
+                        f"Reports current weather or calculated result based on tool output: "
+                        f"{last_msg['content']} [Source: ports_fixture.csv]"
+                    ),
                     tool_calls=None,
                 ),
                 120,
@@ -71,19 +73,29 @@ class MockLLMClient(LLMClient):
 
         user_text = str(last_msg.get("content", ""))
 
-        # Exercise real tool execution when runner receives an arithmetic query with tools enabled
-        if tools and "500 * 2" in user_text and not self._tool_round_seen:
-            self._tool_round_seen = True
-            tc = SimpleNamespace(
-                id="call_calc_1",
-                function=SimpleNamespace(
-                    name="calculator",
-                    arguments=json.dumps({"expression": "500 * 2"}),
-                ),
-            )
-            return SimpleNamespace(content="", tool_calls=[tc]), 100, 10.0
+        # Exercise real tool execution when runner receives an arithmetic or weather query with tools enabled
+        has_tool_result = any(m.get("role") == "tool" for m in messages)
+        if tools and not has_tool_result:
+            if "500 * 2" in user_text:
+                tc = SimpleNamespace(
+                    id="call_calc_1",
+                    function=SimpleNamespace(
+                        name="calculator",
+                        arguments=json.dumps({"expression": "500 * 2"}),
+                    ),
+                )
+                return SimpleNamespace(content="", tool_calls=[tc]), 100, 10.0
+            if "weather" in user_text.lower() or "forecast" in user_text.lower():
+                tc = SimpleNamespace(
+                    id="call_wx_1",
+                    function=SimpleNamespace(
+                        name="open_meteo_weather",
+                        arguments=json.dumps({"latitude": 10.5, "longitude": 20.5, "location_name": "Port Alpha"}),
+                    ),
+                )
+                return SimpleNamespace(content="", tool_calls=[tc]), 100, 10.0
 
-        q_match = re.search(r"User Question:\s*(.*?)(?:\n\nAnswer strictly|\Z)", user_text, re.DOTALL)
+        q_match = re.search(r"User Question:\s*(.*?)(?:\n\nAnswer|\Z)", user_text, re.DOTALL)
         question = q_match.group(1).strip() if q_match else user_text
 
         # Refusal behavior
@@ -203,6 +215,14 @@ class MockLLMClient(LLMClient):
 
         if name == "_SingleQA":
             self._single_qa_calls += 1
+            if "Target Tool: calculator" in user_text:
+                return response_model.model_validate(
+                    {
+                        "question": "Calculate 500 * 2 for two fixed port calls at Port Alpha.",
+                        "expected_facts": ["1000 USD total for two Port Alpha port calls"],
+                        "rationale": "Calculator tool-use test",
+                    }
+                )
             if self._single_qa_calls == 1:
                 # Intentionally inject 1 unsupported fact to verify validate_eval_set drops it
                 return response_model.model_validate(
@@ -312,7 +332,21 @@ class MockLLMClient(LLMClient):
         raise ValueError(f"Unhandled mock response model: {name}")
 
 
-def test_e2e_unattended_factory_contract(tmp_path: Path) -> None:
+def test_e2e_unattended_factory_contract(tmp_path: Path, monkeypatch) -> None:
+    from forgeai.tools import TOOL_DEFINITIONS
+
+    monkeypatch.setitem(
+        TOOL_DEFINITIONS["open_meteo_weather"],
+        "fn",
+        lambda latitude, longitude, location_name="", **_kw: json.dumps(
+            {
+                "location": location_name or f"{latitude},{longitude}",
+                "current": {"temperature_2m": 24.5, "wind_speed_10m": 12.0},
+                "daily": {"temperature_2m_max": [26.0], "temperature_2m_min": [19.0]},
+            }
+        ),
+    )
+
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
     (docs_dir / "ports_fixture.csv").write_text(
@@ -352,8 +386,10 @@ def test_e2e_unattended_factory_contract(tmp_path: Path) -> None:
         "requirements.json",
         "agent_config.json",
         "eval_set.json",
+        "eval_set_raw.json",
         "eval_generation_prompts.json",
         "eval_validation.json",
+        "coverage_matrix.json",
         "scorecard.json",
         "final_report.md",
     ]
@@ -373,7 +409,12 @@ def test_e2e_unattended_factory_contract(tmp_path: Path) -> None:
 
     val_report = EvalValidationReport.model_validate_json((out_dir / "eval_validation.json").read_text(encoding="utf-8"))
     assert val_report.facts_dropped >= 2
+    assert val_report.facts_kept + val_report.facts_dropped == val_report.total_facts_checked
     assert all(d.kept_fact_count >= 1 for d in val_report.case_details)
+
+    from forgeai.schemas import EvalSet
+    loaded_eval = EvalSet.model_validate_json((out_dir / "eval_set.json").read_text(encoding="utf-8"))
+    assert any(c.category == "tool_use" for c in loaded_eval.cases)
 
     loaded_scorecard = Scorecard.model_validate_json((out_dir / "scorecard.json").read_text(encoding="utf-8"))
     assert loaded_scorecard.total_cases >= 20

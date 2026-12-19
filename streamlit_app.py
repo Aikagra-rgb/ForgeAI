@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import runpy
 import sys
 from pathlib import Path
 
@@ -11,4 +10,6 @@ _SRC = _ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-runpy.run_path(str(_SRC / "forgeai" / "app.py"), run_name="__main__")
+from forgeai.app import main
+
+main()

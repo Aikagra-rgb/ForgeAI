@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Literal, Optional
+
 from pydantic import BaseModel, Field
 
 
@@ -10,7 +11,7 @@ class DocProfile(BaseModel):
     """Lightweight profile of a single document in the knowledge folder."""
 
     filename: str
-    file_type: Literal["pdf", "csv", "txt", "md"]
+    file_type: Literal["pdf", "csv", "txt", "md", "docx", "xlsx", "json"]
     title: str
     headings: list[str] = Field(default_factory=list)
     summary_bullets: list[str] = Field(default_factory=list)
@@ -27,6 +28,7 @@ class CorpusManifest(BaseModel):
     docs_dir: str
     total_files: int
     documents: list[DocProfile] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ClarifyingQA(BaseModel):
@@ -131,10 +133,11 @@ class EvalCase(BaseModel):
     """A single auto-generated evaluation test case."""
 
     id: str
-    category: Literal["answerable", "refusal", "edge_multi_doc", "edge_ambiguous"]
+    category: Literal["answerable", "refusal", "edge_multi_doc", "edge_ambiguous", "tool_use"]
     question: str
     expected_source_docs: list[str] = Field(default_factory=list)
     expected_facts: list[str] = Field(default_factory=list)
+    expected_tools: list[str] = Field(default_factory=list)
     should_refuse: bool = False
     source_chunk_ids: list[str] = Field(default_factory=list)
     rationale: str = ""
@@ -193,6 +196,7 @@ class EvalValidationReport(BaseModel):
     facts_kept: int
     facts_dropped: int
     cases_regenerated: int
+    fallback_facts_used: int = 0
     case_details: list[EvalCaseValidation] = Field(default_factory=list)
 
 
@@ -242,6 +246,7 @@ class JudgeResult(BaseModel):
     citation_present: bool
     refused: bool
     refusal_correct: bool
+    tool_call_correct: bool = True
     fact_checks: list[FactCheck] = Field(default_factory=list)
     fact_score: float = 0.0
     grounded: bool = True
@@ -277,8 +282,8 @@ class IterationLog(BaseModel):
 class RunBudget(BaseModel):
     """Token and latency budget tracking for early stopping."""
 
-    max_tokens: int = 250000
-    max_latency_seconds: float = 900.0
+    max_tokens: int = 400000
+    max_latency_seconds: float = 1200.0
     tokens_used: int = 0
     latency_seconds: float = 0.0
     stopped_early: bool = False

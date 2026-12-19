@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 from pydantic import BaseModel
 
 from forgeai.judge import judge_case
-from forgeai.llm import BudgetExceededError, LLMClient
+from forgeai.llm import BudgetExceededError, LLMClient, make_judge_client
 from forgeai.runner import GenericAgentRunner
 from forgeai.schemas import (
     AgentConfig,
+    EvalCase,
     EvalSet,
     IterationDiff,
     IterationLog,
@@ -32,24 +36,80 @@ def evaluate_agent(
     docs_dir: str,
     llm: LLMClient,
     on_case: Optional[Callable[[int, int, str], None]] = None,
+    max_workers: Optional[int] = None,
 ) -> list[JudgeResult]:
     """Run GenericAgentRunner on every EvalCase and grade with the Hybrid Judge."""
     runner = GenericAgentRunner(config=config, docs_dir=docs_dir, llm=llm)
-    results: list[JudgeResult] = []
+    judge_llm = make_judge_client(llm)
+    workers = max(1, max_workers if max_workers is not None else int(os.getenv("FORGEAI_CONCURRENCY", "1")))
     total = len(eval_set.cases)
-    for idx, case in enumerate(eval_set.cases, start=1):
-        if on_case is not None:
-            on_case(idx, total, case.id)
+
+    if workers <= 1 or total <= 1:
+        results: list[JudgeResult] = []
+        for idx, case in enumerate(eval_set.cases, start=1):
+            if on_case is not None:
+                on_case(idx, total, case.id)
+            trace = runner.run(case.question)
+            result = judge_case(case, trace, judge_llm)
+            results.append(result)
+        return results
+
+    progress_lock = threading.Lock()
+    completed = 0
+
+    def _run_one(case: EvalCase) -> JudgeResult:
+        nonlocal completed
         trace = runner.run(case.question)
-        result = judge_case(case, trace, llm)
-        results.append(result)
-    return results
+        result = judge_case(case, trace, judge_llm)
+        if on_case is not None:
+            with progress_lock:
+                completed += 1
+                on_case(completed, total, case.id)
+        return result
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_run_one, eval_set.cases))
 
 
 def _pass_rate(results: list[JudgeResult]) -> float:
     if not results:
         return 0.0
     return sum(1 for r in results if r.passed) / len(results)
+
+
+def _mean_fact_score(results: list[JudgeResult]) -> float:
+    if not results:
+        return 0.0
+    return sum(r.fact_score for r in results) / len(results)
+
+
+def _split_train_holdout_ids(
+    cases: list[EvalCase],
+    holdout_fraction: float,
+) -> tuple[set[str], set[str]]:
+    """Create a deterministic stratified train/holdout split to guard against prompt overfitting."""
+    if holdout_fraction <= 0.0 or len(cases) < 12:
+        return {c.id for c in cases}, set()
+
+    by_cat: dict[str, list[EvalCase]] = {}
+    for case in cases:
+        by_cat.setdefault(case.category, []).append(case)
+
+    train_ids: set[str] = set()
+    holdout_ids: set[str] = set()
+    for cat_cases in by_cat.values():
+        if len(cat_cases) < 3:
+            train_ids.update(c.id for c in cat_cases)
+            continue
+        n_hold = max(1, min(len(cat_cases) - 1, round(len(cat_cases) * holdout_fraction)))
+        step = max(1, len(cat_cases) // n_hold)
+        picked = {cat_cases[i * step].id for i in range(n_hold) if i * step < len(cat_cases)}
+        for c in cat_cases:
+            if c.id in picked:
+                holdout_ids.add(c.id)
+            else:
+                train_ids.add(c.id)
+    return train_ids, holdout_ids
 
 
 def _apply_targeted_patch(
@@ -164,9 +224,12 @@ def run_optimization_loop(
     max_iterations: int = 3,
     target_pass_rate: float = 0.90,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    holdout_fraction: float = 0.2,
+    max_workers: Optional[int] = None,
 ) -> tuple[AgentConfig, Scorecard]:
-    """Run up to max_iterations of targeted critic-optimizer improvements."""
+    """Run up to max_iterations of targeted critic-optimizer improvements with holdout guarding."""
     emit = progress_cb or (lambda pct, msg: None)
+    train_ids, holdout_ids = _split_train_holdout_ids(eval_set.cases, holdout_fraction)
     current_config = initial_config
     current_results = evaluate_agent(
         current_config,
@@ -177,6 +240,7 @@ def run_optimization_loop(
             0.35 * (i / max(1, n)),
             f"Baseline evaluation: case {i}/{n} ({cid})",
         ),
+        max_workers=max_workers,
     )
     initial_rate = _pass_rate(current_results)
     emit(0.38, f"Baseline evaluation finished: {initial_rate:.1%} pass rate")
@@ -191,12 +255,16 @@ def run_optimization_loop(
         if not failed or score_before >= target_pass_rate:
             break
 
-        counts = Counter(r.failure_category or "prompt_defect" for r in failed)
+        train_failed = [r for r in failed if r.case_id in train_ids]
+        if not train_failed:
+            break
+
+        counts = Counter(r.failure_category or "prompt_defect" for r in train_failed)
         ranked_cats = [cat for cat, _ in counts.most_common() if cat not in skipped_categories]
         if not ranked_cats:
             break
         dominant_cat = ranked_cats[0]
-        addressed_ids = [r.case_id for r in failed if (r.failure_category or "prompt_defect") == dominant_cat]
+        addressed_ids = [r.case_id for r in train_failed if (r.failure_category or "prompt_defect") == dominant_cat]
 
         t0 = time.perf_counter()
         tok_before = llm.budget.tokens_used
@@ -206,7 +274,7 @@ def run_optimization_loop(
 
         try:
             candidate_config, diffs = _apply_targeted_patch(
-                current_config, dominant_cat, [r for r in failed if r.case_id in addressed_ids], eval_set, llm
+                current_config, dominant_cat, [r for r in train_failed if r.case_id in addressed_ids], eval_set, llm
             )
             candidate_results = evaluate_agent(
                 candidate_config,
@@ -217,23 +285,48 @@ def run_optimization_loop(
                     _s + _sp * (0.15 + 0.85 * (i / max(1, n))),
                     f"Iteration {_it}/{max_iterations} re-evaluation: case {i}/{n} ({cid})",
                 ),
+                max_workers=max_workers,
             )
         except BudgetExceededError:
             break
 
         score_after = _pass_rate(candidate_results)
         passed_after = sum(1 for r in candidate_results if r.passed)
+        mean_fact_before = _mean_fact_score(current_results)
+        mean_fact_after = _mean_fact_score(candidate_results)
         tok_used = llm.budget.tokens_used - tok_before
         lat_ms = (time.perf_counter() - t0) * 1000.0
 
-        # Roll back if the patch degraded performance
-        if score_after < score_before:
+        holdout_before = _pass_rate([r for r in current_results if r.case_id in holdout_ids])
+        holdout_after = _pass_rate([r for r in candidate_results if r.case_id in holdout_ids])
+        holdout_regressed = bool(holdout_ids) and (holdout_after < holdout_before)
+
+        improved = (not holdout_regressed) and (
+            (score_after > score_before)
+            or (score_after == score_before and mean_fact_after > mean_fact_before + 0.02)
+        )
+
+        # Roll back if the patch degraded performance, regressed holdout, or plateaued without gains
+        if not improved:
+            if holdout_regressed:
+                rollback_reason = (
+                    f"Rolled back patch because holdout pass rate dropped ({holdout_before:.1%} -> {holdout_after:.1%})."
+                )
+            elif score_after < score_before:
+                rollback_reason = (
+                    f"Rolled back patch because pass rate dropped ({score_before:.1%} -> {score_after:.1%})."
+                )
+            else:
+                rollback_reason = (
+                    f"Rolled back non-improving plateau patch ({score_before:.1%} -> {score_after:.1%}) "
+                    f"to try next failure category."
+                )
             diffs.append(
                 IterationDiff(
                     component="rollback",
                     before=f"v{candidate_config.version}",
                     after=f"v{current_config.version}",
-                    reason=f"Rolled back patch because pass rate dropped ({score_before:.1%} -> {score_after:.1%}).",
+                    reason=rollback_reason,
                 )
             )
             iterations.append(
@@ -271,10 +364,6 @@ def run_optimization_loop(
         )
         current_config = candidate_config
         current_results = candidate_results
-
-        # Early stop if plateaued
-        if score_after == score_before:
-            break
 
     final_rate = _pass_rate(current_results)
     passed_final = sum(1 for r in current_results if r.passed)

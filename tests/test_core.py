@@ -285,33 +285,24 @@ def test_regression_and_baseline_reports_classify_deltas():
 
 
 def test_input_fingerprint_detects_brief_and_upload_changes():
-    import hashlib
     from types import SimpleNamespace
 
-    # Load pure fingerprint logic without executing top-level Streamlit page code
-    app_src = Path("src/forgeai/app.py").read_text(encoding="utf-8")
-    assert "def _compute_input_fingerprint(" in app_src
+    from forgeai.ui_helpers import compute_input_fingerprint
 
     def _mock_upload(name: str, payload: bytes):
         return SimpleNamespace(name=name, getvalue=lambda: payload)
-
-    ns: dict = {"hashlib": hashlib, "Path": Path}
-    start = app_src.index("def _docs_signature(")
-    end = app_src.index("@st.cache_resource")
-    exec(app_src[start:end], ns)
-    fp = ns["_compute_input_fingerprint"]
 
     u1 = [_mock_upload("policy.md", b"v1")]
     u2 = [_mock_upload("policy.md", b"v2")]
     u3 = [_mock_upload("other.md", b"v1")]
 
-    f_base = fp("Upload files", "Brief A", "./output/run", u1, "")
-    assert f_base == fp("Upload files", "Brief A ", "./output/run", u1, "")
-    assert f_base != fp("Upload files", "Brief B", "./output/run", u1, "")
-    assert f_base != fp("Upload files", "Brief A", "./output/run", u2, "")
-    assert f_base != fp("Upload files", "Brief A", "./output/run", u3, "")
-    assert f_base != fp("Upload files", "Brief A", "./output/other", u1, "")
-    assert f_base != fp("Use local paths", "Brief A", "./output/run", [], "./demos/hr_policy/docs")
+    f_base = compute_input_fingerprint("Upload files", "Brief A", "./output/run", u1, "")
+    assert f_base == compute_input_fingerprint("Upload files", "Brief A ", "./output/run", u1, "")
+    assert f_base != compute_input_fingerprint("Upload files", "Brief B", "./output/run", u1, "")
+    assert f_base != compute_input_fingerprint("Upload files", "Brief A", "./output/run", u2, "")
+    assert f_base != compute_input_fingerprint("Upload files", "Brief A", "./output/run", u3, "")
+    assert f_base != compute_input_fingerprint("Upload files", "Brief A", "./output/other", u1, "")
+    assert f_base != compute_input_fingerprint("Use local paths", "Brief A", "./output/run", [], "./demos/hr_policy/docs")
 
 
 
@@ -421,18 +412,1032 @@ def test_deterministic_external_write_guard_catches_4b_missed_gaps():
 
 
 def test_format_chat_markdown_cleans_latex_and_escapes_currency():
-    import re as _re
-
-    app_src = Path("src/forgeai/app.py").read_text(encoding="utf-8")
-    ns: dict = {"re": _re}
-    start = app_src.index("def _format_chat_markdown(")
-    end = app_src.index("with tab_factory:")
-    exec(app_src[start:end], ns)
-    fmt = ns["_format_chat_markdown"]
+    from forgeai.ui_helpers import format_chat_markdown
 
     raw = r"Revenue at $68/MWh: \(96 \times 68 \text{ USD} = $6,528\)."
-    out = fmt(raw)
+    out = format_chat_markdown(raw)
     assert r"\times" not in out
     assert r"\(" not in out and r"\)" not in out
     assert "×" in out
     assert r"\$68/MWh" in out and r"\$6,528" in out
+
+
+def test_ui_helpers_recursive_signature_path_and_url_validation(tmp_path: Path) -> None:
+    import pytest
+
+    from forgeai.ui_helpers import docs_signature, validate_endpoint_url, validate_safe_path
+
+    sub = tmp_path / "nested"
+    sub.mkdir()
+    nested_file = sub / "guide.md"
+    nested_file.write_text("v1", encoding="utf-8")
+    sig1 = docs_signature(str(tmp_path))
+    assert any(rel == "nested/guide.md" for rel, _ in sig1)
+
+    nested_file.write_text("v2 longer", encoding="utf-8")
+    import os
+    os.utime(nested_file, ns=(nested_file.stat().st_atime_ns, nested_file.stat().st_mtime_ns + 1_000_000))
+    sig2 = docs_signature(str(tmp_path))
+    assert sig1 != sig2
+
+    allowed = [tmp_path / "demos", tmp_path / "output"]
+    allowed[0].mkdir()
+    safe = validate_safe_path(str(allowed[0] / "a.txt"), allowed)
+    assert safe == (allowed[0] / "a.txt").resolve()
+    with pytest.raises(ValueError):
+        validate_safe_path(str(tmp_path / ".." / "etc" / "passwd"), allowed)
+
+    assert validate_endpoint_url("https://integrate.api.nvidia.com/v1", hosted=True) == "https://integrate.api.nvidia.com/v1"
+    for bad_url in (
+        "http://integrate.api.nvidia.com/v1",
+        "https://localhost:11434/v1",
+        "https://127.0.0.1/v1",
+        "https://169.254.169.254/latest",
+        "https://10.0.0.5/v1",
+        "https://service.internal/v1",
+    ):
+        with pytest.raises(ValueError):
+            validate_endpoint_url(bad_url, hosted=True)
+
+
+def test_runner_blocks_unselected_tools_and_truncates_output(tmp_path: Path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from forgeai.llm import LLMClient
+    from forgeai.runner import MAX_TOOL_OUTPUT_CHARS, GenericAgentRunner
+    from forgeai.schemas import (
+        AgentConfig,
+        OutputContract,
+        RetrievalConfig,
+        RunBudget,
+        SystemPromptSections,
+        ToolSelection,
+    )
+
+    big_csv = tmp_path / "big.csv"
+    big_rows = ["id,desc"] + [f"ID-{i},{'X' * 300}" for i in range(40)]
+    big_csv.write_text("\n".join(big_rows), encoding="utf-8")
+
+    class _SeqMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = True
+            self.calls = 0
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            self.calls += 1
+            if self.calls == 1:
+                tc1 = SimpleNamespace(
+                    id="tc_blocked",
+                    function=SimpleNamespace(name="calculator", arguments=json.dumps({"expression": "2 + 2"})),
+                )
+                tc2 = SimpleNamespace(
+                    id="tc_big",
+                    function=SimpleNamespace(name="csv_lookup", arguments=json.dumps({"query": "*", "limit": 20})),
+                )
+                return SimpleNamespace(content="", tool_calls=[tc1, tc2]), 50, 5.0
+            return SimpleNamespace(content="Done [Source: big.csv]", tool_calls=None), 50, 5.0
+
+    cfg = AgentConfig(
+        agent_name="ToolGuard",
+        description="Test",
+        system_prompt=SystemPromptSections(role="r", instructions="i", guardrails="g", refusal_policy="p"),
+        retrieval_config=RetrievalConfig(),
+        selected_tools=[ToolSelection(name="csv_lookup", justification="CSV lookup")],
+        output_contract=OutputContract(),
+    )
+    runner = GenericAgentRunner(config=cfg, docs_dir=str(tmp_path), llm=_SeqMockLLM())
+    trace = runner.run("Look up everything and calculate 2+2")
+    assert len(trace.tool_calls) == 2
+    blocked, big = trace.tool_calls
+    assert blocked.tool_name == "calculator"
+    assert "not enabled" in blocked.result.lower()
+    assert big.tool_name == "csv_lookup"
+    assert len(big.result) <= MAX_TOOL_OUTPUT_CHARS + 32
+    assert big.result.endswith("... [truncated]")
+
+
+def test_csv_lookup_stopwords_scoring_tsv_and_aggregations(tmp_path: Path) -> None:
+    import json
+
+    tsv = tmp_path / "vessels.tsv"
+    tsv.write_text(
+        "code\tregion\tcost_usd\n"
+        "V1\tNorth Sea\t$1,200\n"
+        "V2\tNorth Atlantic\t$800\n"
+        "V3\tNorth Sea\t$400\n",
+        encoding="utf-8",
+    )
+    # Stopword-heavy query should rank exact "North Sea" rows above "North Atlantic"
+    res_raw = execute_tool("csv_lookup", {"query": "what is the cost for North Sea"}, docs_dir=str(tmp_path))
+    rows = json.loads(res_raw)
+    assert rows[0]["file"] == "vessels.tsv"
+    assert rows[0]["data"]["region"] == "North Sea"
+    assert rows[1]["data"]["region"] == "North Sea"
+
+    # Aggregations
+    cnt = json.loads(execute_tool("csv_lookup", {"query": "North Sea", "aggregate": "count"}, docs_dir=str(tmp_path)))
+    assert cnt["result"] == 2
+    total = json.loads(execute_tool("csv_lookup", {"query": "North Sea", "column": "cost_usd", "aggregate": "sum"}, docs_dir=str(tmp_path)))
+    assert total["result"] == 1600
+    avg = json.loads(execute_tool("csv_lookup", {"query": "*", "column": "cost_usd", "aggregate": "avg"}, docs_dir=str(tmp_path)))
+    assert avg["result"] == 800
+    mn = json.loads(execute_tool("csv_lookup", {"query": "*", "column": "cost_usd", "aggregate": "min"}, docs_dir=str(tmp_path)))
+    assert mn["result"] == 400
+    mx = json.loads(execute_tool("csv_lookup", {"query": "*", "column": "cost_usd", "aggregate": "max"}, docs_dir=str(tmp_path)))
+    assert mx["result"] == 1200
+
+    # Manifest treats .tsv as csv
+    manifest = profile_corpus(str(tmp_path))
+    assert manifest.total_files == 1
+    assert manifest.documents[0].file_type == "csv"
+
+
+def test_heading_aware_chunking_and_zero_score_diversity_guard(tmp_path: Path) -> None:
+    doc1 = tmp_path / "policy.md"
+    doc1.write_text(
+        "# Airline Flight Crew Eligibility\n"
+        + " ".join(f"Flight crew rule sentence {i} covers hours and threshold {100 + i}." for i in range(18)),
+        encoding="utf-8",
+    )
+    doc2 = tmp_path / "bananas.txt"
+    doc2.write_text("Tropical fruit ripeness grading manual for banana storage warehouses.", encoding="utf-8")
+
+    chunks = chunk_corpus(str(tmp_path), chunk_size=260, chunk_overlap=40)
+    policy_chunks = [c for c in chunks if c.filename == "policy.md"]
+    assert len(policy_chunks) >= 2
+    assert any(c.text.startswith("[Section: Airline Flight Crew Eligibility]") for c in policy_chunks[1:])
+
+    retriever = HybridRetriever(chunks)
+    hits = retriever.retrieve("Airline flight crew rule sentence hours threshold", top_k=3, mode="hybrid")
+    assert all(c.filename == "policy.md" for c in hits)
+
+
+def test_eval_validation_accounting_invariant_and_tool_cases(tmp_path: Path) -> None:
+    from forgeai.eval_gen import generate_and_validate_eval_set, validate_eval_set
+    from forgeai.llm import LLMClient
+    from forgeai.schemas import EvalCase, EvalSet, FactValidationResult, RunBudget
+
+    class _RejectingMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            name = response_model.__name__
+            user_text = str(messages[-1].get("content", ""))
+            if name == "_FactSupportBatch":
+                facts_part = user_text.split("Candidate Facts:\n", 1)[-1]
+                results = [
+                    FactValidationResult(fact=line.split(". ", 1)[-1], supported=False, answers_question=False)
+                    for line in facts_part.splitlines()
+                    if line.strip()
+                ]
+                return response_model.model_validate({"results": results})
+            if name == "_SingleQA":
+                return response_model.model_validate(
+                    {
+                        "question": "What is the daily allowance for meals?",
+                        "expected_facts": ["Made-up unsupported fact"],
+                        "rationale": "regen",
+                    }
+                )
+            if name == "_RefusalList":
+                return response_model.model_validate({"questions": ["Q1?", "Q2?", "Q3?", "Q4?", "Q5?"]})
+            if name == "_RefusalValidityBatch":
+                return response_model.model_validate({"results": []})
+            raise ValueError(name)
+
+    chunk = DocumentChunk(
+        chunk_id="travel.md::sec::c0",
+        filename="travel.md",
+        page_or_row="chunk 1",
+        text="Meals are reimbursed at $75 per day with itemized receipts.",
+    )
+    eval_set = EvalSet(
+        agent_name="Travel",
+        cases=[
+            EvalCase(
+                id="ans_01",
+                category="answerable",
+                question="What is the meal reimbursement?",
+                expected_source_docs=["travel.md"],
+                expected_facts=["Unsupported initial fact A", "Unsupported initial fact B"],
+                source_chunk_ids=["travel.md::sec::c0"],
+            ),
+            EvalCase(
+                id="tool_01",
+                category="tool_use",
+                question="What is today's date?",
+                expected_facts=["Provides today's current date using the current_date tool."],
+                expected_tools=["current_date"],
+            ),
+        ],
+    )
+    validated, report = validate_eval_set(eval_set, {chunk.chunk_id: chunk}, _RejectingMockLLM())
+    assert report.fallback_facts_used == 1
+    assert report.facts_kept + report.facts_dropped == report.total_facts_checked
+    assert validated.cases[0].expected_facts == ["Meals are reimbursed at $75 per day with itemized receipts."]
+    assert validated.cases[1].expected_facts == ["Provides today's current date using the current_date tool."]
+
+    # Test tool_use generation with calculator + current_date
+    (tmp_path / "rates.csv").write_text("item,price\nMeal,75\n", encoding="utf-8")
+    req = RequirementsDoc(
+        brief="Calculate meal totals and check today's date.",
+        agent_name="CalcDate",
+        scope="Meals",
+        audience="Staff",
+        tone="Concise",
+    )
+    val2, _, _ = generate_and_validate_eval_set(
+        req, str(tmp_path), _RejectingMockLLM(), min_cases=20, selected_tools=["calculator", "current_date"]
+    )
+    tool_cases = [c for c in val2.cases if c.category == "tool_use"]
+    assert len(tool_cases) == 2
+    assert {t for c in tool_cases for t in c.expected_tools} == {"calculator", "current_date"}
+
+
+def test_judge_multidoc_chunk_miss_csv_hit_and_tool_checks() -> None:
+    import json
+
+    from forgeai.judge import judge_case
+    from forgeai.llm import LLMClient
+    from forgeai.schemas import AgentTrace, EvalCase, FactCheck, RunBudget, ToolCallTrace
+
+    class _JudgeMockLLM(LLMClient):
+        def __init__(self, fact_present: bool) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.fact_present = fact_present
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            user_text = str(messages[-1].get("content", ""))
+            facts_part = user_text.split("Expected Facts to Verify:\n", 1)[-1]
+            checks = [
+                FactCheck(fact=line.lstrip("- ").strip(), present=self.fact_present)
+                for line in facts_part.splitlines()
+                if line.strip()
+            ]
+            return response_model.model_validate(
+                {"refused": False, "fact_checks": checks, "grounded": True, "ungrounded_claim": ""}
+            )
+
+    # 1. Multi-doc requires ALL expected docs
+    multi_case = EvalCase(
+        id="m1",
+        category="edge_multi_doc",
+        question="Combine A and B",
+        expected_source_docs=["a.md", "b.md"],
+        expected_facts=["Fact from A"],
+    )
+    trace_partial = AgentTrace(
+        question="Combine A and B",
+        answer="Fact from A [Source: a.md]",
+        retrieved_chunks=[DocumentChunk(chunk_id="a.md::sec::c0", filename="a.md", page_or_row="chunk 1", text="Fact from A")],
+        cited_sources=["a.md"],
+    )
+    res_multi = judge_case(multi_case, trace_partial, _JudgeMockLLM(True))
+    assert not res_multi.passed and res_multi.failure_category == "retrieval_miss"
+
+    # 2. Chunk-level retrieval miss downgrade when filename matched wrong section
+    chunk_case = EvalCase(
+        id="c1",
+        category="answerable",
+        question="Airline crew eligibility hours?",
+        expected_source_docs=["fmla.pdf"],
+        expected_facts=["Airline flight crew must work 504 hours in 12 months."],
+        source_chunk_ids=["fmla.pdf::page 8::c0"],
+    )
+    trace_wrong_chunk = AgentTrace(
+        question="Airline crew eligibility hours?",
+        answer="Not specified in excerpt [Source: fmla.pdf]",
+        retrieved_chunks=[
+            DocumentChunk(
+                chunk_id="fmla.pdf::page 1::c0",
+                filename="fmla.pdf",
+                page_or_row="page 1",
+                text="General overview of federal leave guides and employer posting notices.",
+            )
+        ],
+        cited_sources=["fmla.pdf"],
+    )
+    res_chunk = judge_case(chunk_case, trace_wrong_chunk, _JudgeMockLLM(False))
+    assert not res_chunk.retrieval_hit and res_chunk.failure_category == "retrieval_miss"
+
+    # 3. csv_lookup file output counts as retrieval hit, and missing expected tool fails
+    tool_case = EvalCase(
+        id="t1",
+        category="tool_use",
+        question="Double Port Alpha fee",
+        expected_source_docs=["ports.csv"],
+        expected_facts=["1000 USD"],
+        expected_tools=["calculator"],
+    )
+    trace_csv_no_calc = AgentTrace(
+        question="Double Port Alpha fee",
+        answer="1000 USD [Source: ports.csv]",
+        retrieved_chunks=[],
+        tool_calls=[
+            ToolCallTrace(
+                tool_name="csv_lookup",
+                arguments={"query": "Port Alpha"},
+                result=json.dumps([{"file": "ports.csv", "row": 1, "data": {"port": "Port Alpha", "fee": "500"}}]),
+            )
+        ],
+        cited_sources=["ports.csv"],
+    )
+    res_tool = judge_case(tool_case, trace_csv_no_calc, _JudgeMockLLM(True))
+    assert res_tool.retrieval_hit is True
+    assert res_tool.tool_call_correct is False
+    assert not res_tool.passed and res_tool.failure_category == "prompt_defect"
+
+
+def test_optimizer_rollback_plateau_retry_and_holdout_guard(tmp_path: Path, monkeypatch) -> None:
+    from forgeai.llm import LLMClient
+    from forgeai.optimizer import run_optimization_loop
+    from forgeai.schemas import (
+        AgentConfig,
+        EvalCase,
+        EvalSet,
+        JudgeResult,
+        OutputContract,
+        RetrievalConfig,
+        RunBudget,
+        SystemPromptSections,
+    )
+
+    (tmp_path / "doc.md").write_text("Policy rule text.", encoding="utf-8")
+
+    class _PatchLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.patched_sections: list[str] = []
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            user_text = str(messages[-1].get("content", ""))
+            if "Current `instructions`" in user_text:
+                self.patched_sections.append("instructions")
+                return response_model.model_validate({"updated_text": "plateau instructions", "reason": "try 1"})
+            self.patched_sections.append("refusal_policy")
+            return response_model.model_validate({"updated_text": "fixed refusal policy", "reason": "try 2"})
+
+    cfg = AgentConfig(
+        agent_name="OptTest",
+        description="Test",
+        system_prompt=SystemPromptSections(role="r", instructions="orig instr", guardrails="g", refusal_policy="orig ref"),
+        retrieval_config=RetrievalConfig(),
+        output_contract=OutputContract(),
+    )
+    cases = [EvalCase(id=f"c_{i}", category="answerable", question=f"Q{i}", expected_facts=["f"]) for i in range(12)]
+    eval_set = EvalSet(agent_name="OptTest", cases=cases)
+
+    # Plateau on instructions -> rolls back and retries refusal_policy, which improves score
+    def _fake_eval_plateau(config, ev, docs_dir, llm, on_case=None, max_workers=None):
+        ref = config.system_prompt.refusal_policy
+        results = []
+        for idx, c in enumerate(ev.cases):
+            if ref == "fixed refusal policy":
+                results.append(JudgeResult(case_id=c.id, category=c.category, passed=True, retrieval_hit=True, citation_present=True, refused=False, refusal_correct=True, fact_score=1.0))
+            elif idx < 8:
+                results.append(JudgeResult(case_id=c.id, category=c.category, passed=True, retrieval_hit=True, citation_present=True, refused=False, refusal_correct=True, fact_score=1.0))
+            elif idx < 11:
+                results.append(JudgeResult(case_id=c.id, category=c.category, passed=False, retrieval_hit=True, citation_present=True, refused=False, refusal_correct=True, fact_score=0.0, failure_category="prompt_defect", failure_reason="missed"))
+            else:
+                results.append(JudgeResult(case_id=c.id, category=c.category, passed=False, retrieval_hit=True, citation_present=True, refused=True, refusal_correct=False, fact_score=0.0, failure_category="wrong_refusal", failure_reason="wrong"))
+        return results
+
+    monkeypatch.setattr("forgeai.optimizer.evaluate_agent", _fake_eval_plateau)
+    llm = _PatchLLM()
+    final_cfg, sc = run_optimization_loop(cfg, eval_set, str(tmp_path), llm, max_iterations=3, holdout_fraction=0.2)
+    assert llm.patched_sections == ["instructions", "refusal_policy"]
+    assert sc.iterations[0].changes[-1].component == "rollback"
+    assert final_cfg.system_prompt.instructions == "orig instr"
+    assert final_cfg.system_prompt.refusal_policy == "fixed refusal policy"
+    assert sc.final_pass_rate == 1.0
+
+    # Holdout regression guard: train improves (0..9 pass), holdout (c_0, c_3, c_6, c_9?) degrades -> roll back
+    from forgeai.optimizer import _split_train_holdout_ids
+    train_ids, holdout_ids = _split_train_holdout_ids(cases, 0.2)
+    assert len(holdout_ids) >= 1
+
+    def _fake_eval_holdout_regress(config, ev, docs_dir, llm, on_case=None, max_workers=None):
+        patched = config.system_prompt.instructions != "orig instr"
+        out = []
+        for c in ev.cases:
+            if not patched:
+                # holdout passes, train fails
+                passed = c.id in holdout_ids
+            else:
+                # train passes, holdout fails -> overfit!
+                passed = c.id in train_ids
+            out.append(JudgeResult(
+                case_id=c.id, category=c.category, passed=passed,
+                retrieval_hit=True, citation_present=True, refused=False, refusal_correct=True,
+                fact_score=1.0 if passed else 0.0,
+                failure_category=None if passed else "prompt_defect",
+            ))
+        return out
+
+    monkeypatch.setattr("forgeai.optimizer.evaluate_agent", _fake_eval_holdout_regress)
+    llm2 = _PatchLLM()
+    final_cfg2, sc2 = run_optimization_loop(cfg, eval_set, str(tmp_path), llm2, max_iterations=1, holdout_fraction=0.2)
+    assert final_cfg2.system_prompt.instructions == "orig instr"
+    assert "holdout pass rate dropped" in sc2.iterations[0].changes[-1].reason
+
+
+def test_llm_client_retries_budget_and_concurrency(monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    import pytest
+
+    from forgeai.llm import BudgetExceededError, LLMClient
+    from forgeai.schemas import RunBudget
+
+    monkeypatch.setattr("forgeai.llm.time.sleep", lambda _: None)
+
+    class _FakeCompletions:
+        def __init__(self, behavior):
+            self.behavior = behavior
+            self.calls = []
+
+        def create(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            return self.behavior(kwargs, len(self.calls))
+
+    def _fallback_behavior(kwargs, call_num):
+        if "response_format" in kwargs:
+            raise RuntimeError("400 response_format failed_generation")
+        if "tools" in kwargs:
+            raise RuntimeError("400 tool_use_failed")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}', tool_calls=None))],
+            usage=SimpleNamespace(total_tokens=25),
+        )
+
+    client = LLMClient(base_url="http://localhost:11434/v1", api_key="k", model="m")
+    fake = _FakeCompletions(_fallback_behavior)
+    client.client = SimpleNamespace(chat=SimpleNamespace(completions=fake))
+    msg, tokens, _ = client.chat([{"role": "user", "content": "hi"}], tools=[{"type": "function"}], json_mode=True)
+    assert msg.content == '{"ok": true}'
+    assert tokens == 25
+    assert len(fake.calls) == 3
+
+    # Null response guard (e.g. 5 transient errors + response_format rejection on 6th attempt)
+    def _exhaust_with_fallback(kwargs, call_num):
+        if call_num <= 5:
+            raise RuntimeError("429 try again in 1 ms")
+        raise RuntimeError("400 response_format")
+
+    client_none = LLMClient(base_url="http://localhost:11434/v1", api_key="k", model="m")
+    client_none.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=_FakeCompletions(_exhaust_with_fallback))
+    )
+    with pytest.raises(RuntimeError, match="without a response"):
+        client_none.chat([{"role": "user", "content": "hi"}], json_mode=True)
+
+    # BudgetExceededError vs enforce_budget=False
+    exhausted = LLMClient(budget=RunBudget(max_tokens=10, tokens_used=10), enforce_budget=True)
+    with pytest.raises(BudgetExceededError):
+        exhausted.check_budget()
+
+    unbounded = LLMClient(budget=RunBudget(max_tokens=10, tokens_used=10), enforce_budget=False)
+    unbounded.client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=_FakeCompletions(
+                lambda *_: SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+                    usage=SimpleNamespace(total_tokens=5),
+                )
+            )
+        )
+    )
+    _, t2, _ = unbounded.chat([{"role": "user", "content": "hi"}])
+    assert t2 == 5 and unbounded.budget.tokens_used == 15
+
+    # Thread-safe budget updates
+    conc_client = LLMClient(budget=RunBudget(max_tokens=100000))
+    conc_client.client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=_FakeCompletions(
+                lambda *_: SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+                    usage=SimpleNamespace(total_tokens=10),
+                )
+            )
+        )
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: conc_client.chat([{"role": "user", "content": "hi"}]), range(20)))
+    assert conc_client.budget.tokens_used == 200
+
+
+def test_pipeline_regression_and_baseline_comparison_offline(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from forgeai.llm import LLMClient
+    from forgeai.pipeline import run_baseline_comparison, run_regression
+    from forgeai.schemas import (
+        AgentConfig,
+        EvalCase,
+        EvalSet,
+        FactCheck,
+        OutputContract,
+        RetrievalConfig,
+        RunBudget,
+        SystemPromptSections,
+    )
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "policy.md").write_text("Employees receive 20 days of annual leave.", encoding="utf-8")
+
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir()
+    req = RequirementsDoc(
+        brief="Answer leave policy questions.",
+        agent_name="LeaveBot",
+        scope="Leave policy",
+        audience="Staff",
+        tone="Concise",
+        must_answer_topics=["Annual leave"],
+    )
+    (art_dir / "requirements.json").write_text(req.model_dump_json(indent=2), encoding="utf-8")
+    eval_set = EvalSet(
+        agent_name="LeaveBot",
+        cases=[
+            EvalCase(
+                id="ans_01",
+                category="answerable",
+                question="How many days of annual leave do employees receive?",
+                expected_source_docs=["policy.md"],
+                expected_facts=["20 days of annual leave"],
+            )
+        ],
+    )
+    (art_dir / "eval_set.json").write_text(eval_set.model_dump_json(indent=2), encoding="utf-8")
+    base_cfg = AgentConfig(
+        agent_name="LeaveBot",
+        description="Leave bot",
+        system_prompt=SystemPromptSections(role="r", instructions="i", guardrails="g", refusal_policy="p"),
+        retrieval_config=RetrievalConfig(),
+        output_contract=OutputContract(),
+    )
+    (art_dir / "agent_config.json").write_text(base_cfg.model_dump_json(indent=2), encoding="utf-8")
+    human_cfg_path = tmp_path / "human_cfg.json"
+    human_cfg_path.write_text(base_cfg.model_copy(update={"agent_name": "HumanLeaveBot"}).model_dump_json(indent=2), encoding="utf-8")
+
+    class _PipelineMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            return SimpleNamespace(content="Employees receive 20 days of annual leave [Source: policy.md].", tool_calls=None), 40, 5.0
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            name = response_model.__name__
+            if name == "_ToolSelectionAudit":
+                return response_model.model_validate({"decisions": [{"name": "calculator", "needed": False, "justification": "No math"}]})
+            if name == "AgentConfig":
+                return base_cfg
+            if name == "_JudgeRubricOutput":
+                return response_model.model_validate(
+                    {
+                        "refused": False,
+                        "fact_checks": [FactCheck(fact="20 days of annual leave", present=True)],
+                        "grounded": True,
+                        "ungrounded_claim": "",
+                    }
+                )
+            raise ValueError(name)
+
+    mock_llm = _PipelineMockLLM()
+    reg_sc = run_regression(docs_dir=str(docs_dir), artifacts_dir=str(art_dir), llm=mock_llm)
+    assert reg_sc.final_pass_rate == 1.0
+    assert (art_dir / "regression_scorecard.json").exists()
+    assert (art_dir / "regression_report.md").exists()
+
+    fac_sc, hum_sc, comp_path = run_baseline_comparison(
+        baseline_config_path=str(human_cfg_path),
+        docs_dir=str(docs_dir),
+        artifacts_dir=str(art_dir),
+        llm=mock_llm,
+    )
+    assert fac_sc.final_pass_rate == 1.0 and hum_sc.final_pass_rate == 1.0
+    assert comp_path.exists()
+    assert (art_dir / "baseline_scorecard.json").exists()
+
+
+def test_committed_demo_artifacts_backward_compatible() -> None:
+    from forgeai.schemas import AgentConfig, EvalSet, EvalValidationReport, RequirementsDoc, Scorecard
+
+    demos_root = Path("demos")
+    for out_dir in sorted(demos_root.glob("*/output")):
+        AgentConfig.model_validate_json((out_dir / "agent_config.json").read_text(encoding="utf-8"))
+        RequirementsDoc.model_validate_json((out_dir / "requirements.json").read_text(encoding="utf-8"))
+        EvalSet.model_validate_json((out_dir / "eval_set.json").read_text(encoding="utf-8"))
+        EvalValidationReport.model_validate_json((out_dir / "eval_validation.json").read_text(encoding="utf-8"))
+        Scorecard.model_validate_json((out_dir / "scorecard.json").read_text(encoding="utf-8"))
+
+
+def test_pdf_tables_blank_pdf_warning_and_docx_xlsx_json_ingestion(tmp_path: Path) -> None:
+    import json
+    import zipfile
+
+    import pymupdf
+
+    # 1. PDF with drawn table + empty/scanned PDF warning
+    pdf_tbl = tmp_path / "rates.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    # Draw 2x2 grid lines for find_tables()
+    for y in (50, 80, 110):
+        page.draw_line((50, y), (250, y))
+    for x in (50, 150, 250):
+        page.draw_line((x, 50), (x, 110))
+    page.insert_text((60, 70), "Code")
+    page.insert_text((160, 70), "Fee")
+    page.insert_text((60, 100), "P1")
+    page.insert_text((160, 100), "500")
+    doc.save(str(pdf_tbl))
+    doc.close()
+
+    blank_pdf = tmp_path / "scanned.pdf"
+    bdoc = pymupdf.open()
+    bdoc.new_page()
+    bdoc.save(str(blank_pdf))
+    bdoc.close()
+
+    # 2. Minimal .docx with paragraph + table
+    docx_path = tmp_path / "sop.docx"
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        "<w:p><w:r><w:t># Safety SOP</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Inspect seals daily.</w:t></w:r></w:p>"
+        "<w:tbl>"
+        "<w:tr><w:tc><w:p><w:r><w:t>Zone</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Limit</w:t></w:r></w:p></w:tc></w:tr>"
+        "<w:tr><w:tc><w:p><w:r><w:t>ColdA</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>4C</w:t></w:r></w:p></w:tc></w:tr>"
+        "</w:tbl>"
+        "</w:body></w:document>"
+    )
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr("word/document.xml", doc_xml)
+
+    # 3. Minimal .xlsx with shared strings
+    xlsx_path = tmp_path / "tariffs.xlsx"
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/></Relationships>'
+    )
+    ss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="3" uniqueCount="3">'
+        "<si><t>Port</t></si><si><t>Fee</t></si><si><t>Alpha</t></si></sst>"
+    )
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+        '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>500</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    with zipfile.ZipFile(xlsx_path, "w") as zf:
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/sharedStrings.xml", ss_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    # 4. JSON records file
+    (tmp_path / "catalog.json").write_text(
+        json.dumps([{"sku": "A1", "price": 25}]), encoding="utf-8"
+    )
+
+    manifest = profile_corpus(str(tmp_path))
+    assert any("scanned.pdf" in w and "0 words" in w for w in manifest.warnings)
+    by_name = {d.filename: d for d in manifest.documents}
+    assert by_name["sop.docx"].file_type == "docx"
+    assert by_name["tariffs.xlsx"].file_type == "xlsx"
+    assert by_name["tariffs.xlsx"].csv_columns == ["Port", "Fee"]
+    assert by_name["tariffs.xlsx"].csv_row_count == 1
+    assert by_name["catalog.json"].file_type == "json"
+
+    chunks = chunk_corpus(str(tmp_path), chunk_size=600, chunk_overlap=50, extract_pdf_tables=True)
+    pdf_chunks = [c for c in chunks if c.filename == "rates.pdf"]
+    assert any("[Extracted Table]" in c.text and "| Code | Fee |" in c.text for c in pdf_chunks)
+    docx_chunks = [c for c in chunks if c.filename == "sop.docx"]
+    assert any("Inspect seals daily." in c.text and "| Zone | Limit |" in c.text for c in docx_chunks)
+    xlsx_chunks = [c for c in chunks if c.filename == "tariffs.xlsx"]
+    assert any(c.page_or_row == "Rates rows 1-1" and "Port: Alpha | Fee: 500" in c.text for c in xlsx_chunks)
+    json_chunks = [c for c in chunks if c.filename == "catalog.json"]
+    assert any("Row 1: sku: A1 | price: 25" in c.text for c in json_chunks)
+
+
+def test_calculator_math_funcs_percent_modulo_and_weather_geocoding(monkeypatch) -> None:
+    import json
+    import socket
+    from types import SimpleNamespace
+
+    from forgeai.ui_helpers import validate_endpoint_url
+
+    assert execute_tool("calculator", {"expression": "sqrt(144)"}) == "12"
+    assert execute_tool("calculator", {"expression": "ceil(3.2)"}) == "4"
+    assert execute_tool("calculator", {"expression": "floor(3.8)"}) == "3"
+    assert execute_tool("calculator", {"expression": "2500 * 15%"}) == "375"
+    assert execute_tool("calculator", {"expression": "15% * 200"}) == "30"
+    assert execute_tool("calculator", {"expression": "10% + 5%"}) == "0.15"
+    assert execute_tool("calculator", {"expression": "10 % 3"}) == "1"
+    assert execute_tool("calculator", {"expression": "10 % (2 + 1)"}) == "1"
+
+    # Weather geocoding fallback (mocked HTTP)
+    calls: list[str] = []
+
+    class _FakeHttpClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            calls.append(url)
+            if "geocoding-api" in url:
+                payload = {"results": [{"name": "Aberdeen", "country": "United Kingdom", "latitude": 57.15, "longitude": -2.09}]}
+            else:
+                payload = {"current": {"temperature_2m": 11.5}, "daily": {"temperature_2m_max": [14.0]}}
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    monkeypatch.setattr("forgeai.tools.httpx.Client", _FakeHttpClient)
+    wx = json.loads(execute_tool("open_meteo_weather", {"location_name": "Aberdeen"}))
+    assert wx["location"] == "Aberdeen, United Kingdom"
+    assert wx["current"]["temperature_2m"] == 11.5
+    assert len(calls) == 2
+
+    err_wx = execute_tool("open_meteo_weather", {})
+    assert "error" in err_wx.lower()
+
+    # DNS-resolved SSRF blocking
+    import pytest
+    for bad_ip in ("127.0.0.1", "169.254.169.254"):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, type=None, _ip=bad_ip: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_ip, 443))],
+        )
+        with pytest.raises(ValueError, match="disallowed address"):
+            validate_endpoint_url("https://rebind.example.com/v1", hosted=True)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=None: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    assert validate_endpoint_url("https://api.example.com/v1", hosted=True) == "https://api.example.com/v1"
+
+
+def test_bundle_zip_agent_discovery_and_cli_eval_chat(tmp_path: Path, monkeypatch) -> None:
+    import zipfile
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from forgeai.cli import app as cli_app
+    from forgeai.llm import LLMClient
+    from forgeai.schemas import (
+        AgentConfig,
+        EvalCase,
+        EvalSet,
+        FactCheck,
+        OutputContract,
+        RetrievalConfig,
+        RunBudget,
+        Scorecard,
+        SystemPromptSections,
+    )
+    from forgeai.ui_helpers import build_artifact_bundle_zip, discover_built_agents
+
+    # Bundle zip & agent discovery
+    demo_docs = tmp_path / "demos" / "demo1" / "docs"
+    demo_out = tmp_path / "demos" / "demo1" / "output"
+    demo_docs.mkdir(parents=True)
+    demo_out.mkdir(parents=True)
+    (demo_docs / "policy.txt").write_text("Annual leave is 25 days.", encoding="utf-8")
+
+    cfg = AgentConfig(
+        agent_name="DemoCLI",
+        description="CLI test agent",
+        system_prompt=SystemPromptSections(role="r", instructions="i", guardrails="g", refusal_policy="p"),
+        retrieval_config=RetrievalConfig(),
+        output_contract=OutputContract(),
+    )
+    (demo_out / "agent_config.json").write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+    (demo_out / "final_report.md").write_text("# Report\n", encoding="utf-8")
+    (demo_out / "iteration_1.json").write_text("{}", encoding="utf-8")
+
+    bundle = build_artifact_bundle_zip(demo_out)
+    import io
+    with zipfile.ZipFile(io.BytesIO(bundle)) as zf:
+        assert set(zf.namelist()) == {"agent_config.json", "final_report.md", "iteration_1.json"}
+
+    up_out = tmp_path / "output" / "run1"
+    up_docs = up_out / "input_documents" / "abc123"
+    up_docs.mkdir(parents=True)
+    (up_docs / "note.txt").write_text("hello", encoding="utf-8")
+    (up_out / "agent_config.json").write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+
+    discovered = discover_built_agents([tmp_path / "demos", tmp_path / "output"])
+    assert len(discovered) == 2
+    by_cfg = {cfg_p: docs_p for _, cfg_p, docs_p in discovered}
+    assert by_cfg[str(demo_out.resolve() / "agent_config.json")] == str(demo_docs.resolve())
+    assert by_cfg[str(up_out.resolve() / "agent_config.json")] == str(up_docs.resolve())
+
+    # CLI eval & chat
+    eval_set = EvalSet(
+        agent_name="DemoCLI",
+        cases=[
+            EvalCase(
+                id="ans_01",
+                category="answerable",
+                question="How many days of annual leave?",
+                expected_source_docs=["policy.txt"],
+                expected_facts=["25 days"],
+            )
+        ],
+    )
+    eval_path = tmp_path / "eval_set.json"
+    eval_path.write_text(eval_set.model_dump_json(indent=2), encoding="utf-8")
+    sc_out = tmp_path / "eval_sc.json"
+
+    class _CLIMockLLM(LLMClient):
+        def __init__(self, enforce_budget: bool = True) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = enforce_budget
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            return SimpleNamespace(content="Annual leave is 25 days [Source: policy.txt].", tool_calls=None), 20, 5.0
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            return response_model.model_validate(
+                {"refused": False, "fact_checks": [FactCheck(fact="25 days", present=True)], "grounded": True, "ungrounded_claim": ""}
+            )
+
+    recorded_enforce: list[bool] = []
+
+    def _fake_cli_client(model=None, base_url=None, timeout=None, enforce_budget=True):
+        recorded_enforce.append(enforce_budget)
+        return _CLIMockLLM(enforce_budget=enforce_budget)
+
+    monkeypatch.setattr("forgeai.cli._build_cli_client", _fake_cli_client)
+    runner = CliRunner()
+    res_eval = runner.invoke(
+        cli_app,
+        [
+            "eval",
+            "--config",
+            str(demo_out / "agent_config.json"),
+            "--docs",
+            str(demo_docs),
+            "--eval-set",
+            str(eval_path),
+            "--out",
+            str(sc_out),
+        ],
+    )
+    assert res_eval.exit_code == 0, res_eval.output
+    loaded_sc = Scorecard.model_validate_json(sc_out.read_text(encoding="utf-8"))
+    assert loaded_sc.final_pass_rate == 1.0
+
+    res_chat = runner.invoke(
+        cli_app,
+        ["chat", "--config", str(demo_out / "agent_config.json"), "--docs", str(demo_docs)],
+        input="exit\n",
+    )
+    assert res_chat.exit_code == 0, res_chat.output
+    assert recorded_enforce == [True, False]
+
+
+def test_prune_old_sessions_and_clean_app_import(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from forgeai.app import main
+    from forgeai.ui_helpers import prune_old_sessions
+
+    assert callable(main)
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    old_dir = sessions / "old_sess"
+    new_dir = sessions / "new_sess"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    (old_dir / "artifact.txt").write_text("stale", encoding="utf-8")
+    (new_dir / "artifact.txt").write_text("fresh", encoding="utf-8")
+
+    stale_ts = time.time() - 48 * 3600
+    os.utime(old_dir, (stale_ts, stale_ts))
+
+    assert prune_old_sessions(tmp_path / "missing") == 0
+    removed = prune_old_sessions(sessions, max_age_hours=24.0)
+    assert removed == 1
+    assert not old_dir.exists()
+    assert new_dir.exists()
+
+
+def test_reasoning_think_extraction_and_nvidia_embedding_support() -> None:
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel
+
+    from forgeai.llm import LLMClient
+    from forgeai.schemas import RunBudget
+
+    class _MiniOut(BaseModel):
+        answer: str
+
+    # Closed and unclosed <think> handling
+    assert _extract_json_block("<think>reasoning</think>\n{\"answer\": \"ok\"}") == '{"answer": "ok"}'
+    assert _extract_json_block("<think>truncated mid-thought {not json") == ""
+    assert _extract_json_block("<think>reasoning\n{\"answer\": \"recovered\"}") == '{"answer": "recovered"}'
+
+    # structured_chat recovers after empty/reasoning-truncated response
+    seen_prompts: list[str] = []
+
+    class _FakeCompletions:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def create(self, **kwargs):
+            self.n += 1
+            seen_prompts.append(str(kwargs["messages"][-1]["content"]))
+            if self.n == 1:
+                content = "<think>long reasoning that hit max_tokens"
+            else:
+                content = '{"answer": "fixed"}'
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content, tool_calls=None))],
+                usage=SimpleNamespace(total_tokens=15),
+            )
+
+    llm = LLMClient(budget=RunBudget(max_tokens=10000))
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    parsed = llm.structured_chat([{"role": "user", "content": "hi"}], _MiniOut)
+    assert parsed.answer == "fixed"
+    assert any("truncated during reasoning" in p for p in seen_prompts)
+
+    # NVIDIA embedding extra_body vs non-NVIDIA embedding
+    embed_calls: list[dict] = []
+
+    class _FakeEmbeddings:
+        def create(self, **kwargs):
+            embed_calls.append(dict(kwargs))
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[1.0, 0.0]) for _ in kwargs["input"]],
+                usage=SimpleNamespace(total_tokens=8),
+            )
+
+    llm.client = SimpleNamespace(embeddings=_FakeEmbeddings())
+    nv_vecs = llm.embed(["hello"], model="nvidia/nv-embedqa-e5-v5", input_type="passage")
+    assert nv_vecs == [[1.0, 0.0]]
+    assert embed_calls[-1]["extra_body"] == {"input_type": "passage", "truncate": "END"}
+
+    oa_vecs = llm.embed(["hello"], model="baai/bge-m3", input_type="query")
+    assert oa_vecs == [[1.0, 0.0]]
+    assert "extra_body" not in embed_calls[-1]
+
+    # HybridRetriever forwards input_type="passage" / "query" and supports 1-arg embed_fn
+    seen_input_types: list[str] = []
+
+    def _two_arg_embed(texts: list[str], input_type: str = "passage") -> list[list[float]]:
+        seen_input_types.append(input_type)
+        return [[1.0, 0.0] if "port" in t.lower() else [0.0, 1.0] for t in texts]
+
+    chunks = [
+        DocumentChunk(chunk_id="c1", filename="a.md", page_or_row="1", text="Port fee details"),
+        DocumentChunk(chunk_id="c2", filename="b.md", page_or_row="1", text="Leave policy"),
+    ]
+    r2 = HybridRetriever(chunks, embed_fn=_two_arg_embed)
+    hits = r2.retrieve("port", top_k=1)
+    assert hits[0].filename == "a.md"
+    assert seen_input_types == ["passage", "query"]
+
+    r1 = HybridRetriever(chunks, embed_fn=lambda texts: [[1.0, 0.0] for _ in texts])
+    assert len(r1.retrieve("port", top_k=1)) == 1

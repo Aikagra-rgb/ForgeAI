@@ -1,5 +1,10 @@
 [server]
 headless = true
+maxUploadSize = 25
+enableXsrfProtection = true
+
+[client]
+showErrorDetails = false
 
 [browser]
 gatherUsageStats = false

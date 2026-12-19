@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Optional, Type, TypeVar
 
@@ -24,11 +26,33 @@ class BudgetExceededError(RuntimeError):
 
 
 def _extract_json_block(text: str) -> str:
-    """Extract a JSON object or array from raw model output."""
+    """Extract a JSON object or array from raw model output, handling closed and unclosed <think> tags."""
     text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
     if fence_match:
         return fence_match.group(1).strip()
+
+    open_think = re.search(r"<think>", text, flags=re.IGNORECASE)
+    if open_think:
+        before = text[: open_think.start()].strip()
+        after = text[open_think.end() :].strip()
+        if "{" not in before and "[" not in before:
+            recovered = ""
+            starts = [i for i in (after.find("{"), after.find("[")) if i != -1]
+            if starts:
+                s = min(starts)
+                close_ch = "}" if after[s] == "{" else "]"
+                e = after.rfind(close_ch)
+                if e > s:
+                    cand = after[s : e + 1]
+                    try:
+                        json.loads(cand)
+                        recovered = cand
+                    except json.JSONDecodeError:
+                        recovered = ""
+            text = recovered
+        else:
+            text = before
 
     first_brace = text.find("{")
     first_bracket = text.find("[")
@@ -54,31 +78,52 @@ class LLMClient:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
         budget: Optional[RunBudget] = None,
+        timeout: Optional[float] = None,
+        enforce_budget: bool = True,
     ) -> None:
         self.base_url = base_url or os.getenv("FORGEAI_BASE_URL", "http://localhost:11434/v1")
         self.api_key = api_key or os.getenv("FORGEAI_API_KEY", "ollama")
         self.model = model or os.getenv("FORGEAI_MODEL", "qwen2.5:7b-instruct")
-        self.client = OpenAI(base_url=self.base_url, api_key=self.api_key)
+        self.timeout = (
+            float(timeout)
+            if timeout is not None
+            else float(os.getenv("FORGEAI_TIMEOUT_SECONDS", "60"))
+        )
+        self.enforce_budget = enforce_budget
+        self._budget_lock = threading.Lock()
+        self.client = OpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            timeout=self.timeout,
+            max_retries=0,
+        )
         self.budget = budget or RunBudget(
             max_tokens=int(os.getenv("FORGEAI_MAX_TOKENS", "400000")),
             max_latency_seconds=float(os.getenv("FORGEAI_MAX_LATENCY_SECONDS", "1200")),
         )
 
+    def _lock_ctx(self) -> Any:
+        lock = getattr(self, "_budget_lock", None)
+        return lock if lock is not None else contextlib.nullcontext()
+
     def check_budget(self) -> None:
         """Raise BudgetExceededError if token or latency limits are exceeded."""
-        if self.budget.tokens_used >= self.budget.max_tokens:
-            self.budget.stopped_early = True
-            self.budget.stop_reason = (
-                f"Token budget exceeded ({self.budget.tokens_used} >= {self.budget.max_tokens})"
-            )
-            raise BudgetExceededError(self.budget.stop_reason)
-        if self.budget.latency_seconds >= self.budget.max_latency_seconds:
-            self.budget.stopped_early = True
-            self.budget.stop_reason = (
-                f"Latency budget exceeded ({self.budget.latency_seconds:.1f}s >= "
-                f"{self.budget.max_latency_seconds:.1f}s)"
-            )
-            raise BudgetExceededError(self.budget.stop_reason)
+        if not getattr(self, "enforce_budget", True):
+            return
+        with self._lock_ctx():
+            if self.budget.tokens_used >= self.budget.max_tokens:
+                self.budget.stopped_early = True
+                self.budget.stop_reason = (
+                    f"Token budget exceeded ({self.budget.tokens_used} >= {self.budget.max_tokens})"
+                )
+                raise BudgetExceededError(self.budget.stop_reason)
+            if self.budget.latency_seconds >= self.budget.max_latency_seconds:
+                self.budget.stopped_early = True
+                self.budget.stop_reason = (
+                    f"Latency budget exceeded ({self.budget.latency_seconds:.1f}s >= "
+                    f"{self.budget.max_latency_seconds:.1f}s)"
+                )
+                raise BudgetExceededError(self.budget.stop_reason)
 
     def chat(
         self,
@@ -137,12 +182,53 @@ class LLMClient:
                     continue
                 raise
 
+        if resp is None:
+            raise RuntimeError("LLM request failed after maximum retries without a response.")
+
         elapsed_s = time.perf_counter() - t0
-        tokens = int(getattr(resp.usage, "total_tokens", 0) or 0)
-        self.budget.tokens_used += tokens
-        self.budget.latency_seconds += elapsed_s
+        tokens = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
+        with self._lock_ctx():
+            self.budget.tokens_used += tokens
+            self.budget.latency_seconds += elapsed_s
 
         return resp.choices[0].message, tokens, elapsed_s * 1000.0
+
+    def embed(
+        self,
+        texts: list[str],
+        model: Optional[str] = None,
+        input_type: Optional[str] = None,
+    ) -> Optional[list[list[float]]]:
+        """Compute dense embeddings via OpenAI-compatible /embeddings if configured."""
+        embed_model = (model or os.getenv("FORGEAI_EMBEDDING_MODEL", "")).strip()
+        if not embed_model or not texts or getattr(self, "client", None) is None:
+            return None
+        kwargs: dict[str, Any] = {"model": embed_model, "input": texts}
+        if input_type and embed_model.lower().startswith("nvidia/"):
+            kwargs["extra_body"] = {"input_type": input_type, "truncate": "END"}
+        try:
+            self.check_budget()
+            t0 = time.perf_counter()
+            try:
+                resp = self.client.embeddings.create(**kwargs)
+            except BudgetExceededError:
+                raise
+            except Exception:
+                if "extra_body" not in kwargs:
+                    raise
+                kwargs.pop("extra_body", None)
+                resp = self.client.embeddings.create(**kwargs)
+            elapsed_s = time.perf_counter() - t0
+            tokens = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
+            with self._lock_ctx():
+                self.budget.tokens_used += tokens
+                self.budget.latency_seconds += elapsed_s
+            vectors = [list(item.embedding) for item in resp.data]
+            return vectors if len(vectors) == len(texts) else None
+        except BudgetExceededError:
+            raise
+        except Exception:
+            return None
 
     def structured_chat(
         self,
@@ -178,6 +264,18 @@ class LLMClient:
             )
             raw = (msg.content or "").strip()
             candidate = _extract_json_block(raw)
+            if not candidate and attempt < max_retries:
+                working_messages.append({"role": "assistant", "content": raw})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous response was empty (likely truncated during reasoning). "
+                            "Return ONLY the concise valid JSON object matching the schema with no reasoning preamble."
+                        ),
+                    }
+                )
+                continue
             try:
                 data = json.loads(candidate)
                 return response_model.model_validate(data)
@@ -198,3 +296,23 @@ class LLMClient:
         raise ValueError(
             f"Failed to parse {response_model.__name__} after {max_retries + 1} attempts: {last_error}"
         )
+
+
+def make_judge_client(base_llm: LLMClient) -> LLMClient:
+    """Return an independent judge LLMClient when FORGEAI_JUDGE_MODEL is configured."""
+    judge_model = os.getenv("FORGEAI_JUDGE_MODEL", "").strip()
+    if not judge_model or getattr(base_llm, "client", None) is None:
+        return base_llm
+    judge_base_url = os.getenv("FORGEAI_JUDGE_BASE_URL", "").strip() or base_llm.base_url
+    judge_api_key = os.getenv("FORGEAI_JUDGE_API_KEY", "").strip() or base_llm.api_key
+    judge_llm = LLMClient(
+        base_url=judge_base_url,
+        api_key=judge_api_key,
+        model=judge_model,
+        budget=base_llm.budget,
+        timeout=getattr(base_llm, "timeout", None),
+        enforce_budget=getattr(base_llm, "enforce_budget", True),
+    )
+    if getattr(base_llm, "_budget_lock", None) is not None:
+        judge_llm._budget_lock = base_llm._budget_lock
+    return judge_llm
