@@ -69,6 +69,16 @@ def _extract_json_block(text: str) -> str:
     return text[start:]
 
 
+def _should_disable_thinking(model: str) -> bool:
+    """Return True if hidden reasoning traces should be disabled via chat_template_kwargs."""
+    override = os.getenv("FORGEAI_DISABLE_THINKING", "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    if override in {"0", "false", "no", "off"}:
+        return False
+    return "nemotron-3" in (model or "").lower()
+
+
 class LLMClient:
     """Thin, resilient wrapper around any OpenAI-compatible chat endpoint."""
 
@@ -148,6 +158,8 @@ class LLMClient:
             kwargs["tool_choice"] = "auto"
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if _should_disable_thinking(self.model):
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
 
         resp = None
         timeout_retries = 0
@@ -157,6 +169,20 @@ class LLMClient:
                 break
             except Exception as exc:
                 err_str = str(exc).lower()
+                # Fallback if provider rejects extra_body / chat_template_kwargs
+                if "extra_body" in kwargs and any(
+                    tok in err_str
+                    for tok in (
+                        "extra_body",
+                        "chat_template_kwargs",
+                        "enable_thinking",
+                        "unrecognized",
+                        "unexpected keyword",
+                        "additional properties",
+                    )
+                ):
+                    kwargs.pop("extra_body", None)
+                    continue
                 # Fallback if provider/model rejects or fails strict server-side json_object validation (e.g. Groq 400)
                 if "response_format" in kwargs and any(
                     tok in err_str

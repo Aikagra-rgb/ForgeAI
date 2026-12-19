@@ -1515,3 +1515,41 @@ def test_timeout_retry_limit_batched_embed_and_per_query_override(monkeypatch) -
         embed_fn=lambda texts, input_type="query": [[1.0, 0.0] for _ in texts],
     )
     assert hits[0].filename == "doc1.md"
+
+
+def test_nemotron_disable_thinking_and_fallback(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from forgeai.llm import LLMClient, _should_disable_thinking
+    from forgeai.schemas import RunBudget
+
+    monkeypatch.delenv("FORGEAI_DISABLE_THINKING", raising=False)
+    assert _should_disable_thinking("nvidia/nemotron-3.5-bolt-e4b") is True
+    assert _should_disable_thinking("nvidia/nemotron-3.5-lightning-30b-a3b") is True
+    assert _should_disable_thinking("qwen2.5:7b-instruct") is False
+
+    monkeypatch.setenv("FORGEAI_DISABLE_THINKING", "0")
+    assert _should_disable_thinking("nvidia/nemotron-3.5-bolt-e4b") is False
+    monkeypatch.setenv("FORGEAI_DISABLE_THINKING", "1")
+    assert _should_disable_thinking("qwen2.5:7b-instruct") is True
+    monkeypatch.delenv("FORGEAI_DISABLE_THINKING", raising=False)
+
+    calls: list[dict] = []
+
+    class _FallbackChat:
+        def create(self, **kwargs):
+            calls.append(dict(kwargs))
+            if "extra_body" in kwargs:
+                raise RuntimeError("400 extra_body chat_template_kwargs unrecognized")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="fast reply", tool_calls=None))],
+                usage=SimpleNamespace(total_tokens=12),
+            )
+
+    client = LLMClient(model="nvidia/nemotron-3.5-bolt-e4b", budget=RunBudget(max_tokens=10000))
+    client.client = SimpleNamespace(chat=SimpleNamespace(completions=_FallbackChat()))
+    msg, tokens, _ = client.chat([{"role": "user", "content": "hi"}])
+    assert msg.content == "fast reply" and tokens == 12
+    assert len(calls) == 2
+    assert calls[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert "extra_body" not in calls[1]
