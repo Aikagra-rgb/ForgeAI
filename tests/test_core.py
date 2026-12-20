@@ -2169,3 +2169,63 @@ def test_tool_use_eval_gen_includes_clarifying_rules() -> None:
     assert len(cases) == 1
     assert "Clarifying Rules (MUST obey):" in seen_prompts[0]
     assert "Flat per-session fee; never multiply consumable_fee_usd by hours." in seen_prompts[0]
+
+
+def test_runner_synthesizes_final_answer_after_max_tool_rounds(tmp_path: Path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from forgeai.llm import LLMClient
+    from forgeai.runner import GenericAgentRunner
+    from forgeai.schemas import (
+        AgentConfig,
+        OutputContract,
+        RetrievalConfig,
+        RunBudget,
+        SystemPromptSections,
+        ToolSelection,
+    )
+
+    (tmp_path / "catalog.csv").write_text("item,fee\nwaterjet,55\n", encoding="utf-8")
+    cfg = AgentConfig(
+        agent_name="CalcLoopBot",
+        description="Test forced synthesis after max_tool_rounds",
+        system_prompt=SystemPromptSections(role="r", instructions="i", guardrails="g", refusal_policy="p"),
+        selected_tools=[ToolSelection(name="calculator", justification="Compute totals")],
+        retrieval_config=RetrievalConfig(),
+        output_contract=OutputContract(),
+    )
+
+    class _LoopingToolLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+            self.call_idx = 0
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            self.call_idx += 1
+            if tools:
+                tc = SimpleNamespace(
+                    id=f"tc_{self.call_idx}",
+                    function=SimpleNamespace(
+                        name="calculator",
+                        arguments=json.dumps({"expression": "4 * 55"}),
+                    ),
+                )
+                return SimpleNamespace(content="", tool_calls=[tc]), 10, 1.0
+            assert "Tool calls are complete." in str(messages[-1]["content"])
+            return (
+                SimpleNamespace(
+                    content="<think>final math</think>\nTotal cost is $211 [Source: catalog.csv].",
+                    tool_calls=None,
+                ),
+                12,
+                1.0,
+            )
+
+    runner = GenericAgentRunner(config=cfg, docs_dir=str(tmp_path), llm=_LoopingToolLLM())
+    trace = runner.run("Calculate total cost", max_tool_rounds=2)
+    assert len(trace.tool_calls) == 2
+    assert trace.answer == "Total cost is $211 [Source: catalog.csv]."
+    assert "catalog.csv" in trace.cited_sources

@@ -106,7 +106,7 @@ class GenericAgentRunner:
         self,
         question: str,
         history: Optional[list[dict[str, str]]] = None,
-        max_tool_rounds: int = 3,
+        max_tool_rounds: int = 5,
     ) -> AgentTrace:
         """Answer a single user query using retrieval + only the configured tools."""
         t0 = time.perf_counter()
@@ -157,17 +157,29 @@ class GenericAgentRunner:
         tool_traces: list[ToolCallTrace] = []
         final_answer = ""
 
-        for _ in range(max_tool_rounds + 1):
+        for round_idx in range(max_tool_rounds + 1):
+            allow_tools = bool(self.openai_tools) and (round_idx < max_tool_rounds)
+            if not allow_tools and tool_traces:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Tool calls are complete. Now write the final grounded answer to the User Question "
+                            "using the retrieved context and tool results above, with [Source: <filename>] citations."
+                        ),
+                    }
+                )
             msg, tokens, _ = self.llm.chat(
                 messages=messages,
                 temperature=0.1,
-                tools=self.openai_tools if self.openai_tools else None,
+                tools=self.openai_tools if allow_tools else None,
             )
             total_tokens += tokens
 
-            tool_calls = getattr(msg, "tool_calls", None) or []
+            tool_calls = (getattr(msg, "tool_calls", None) or []) if allow_tools else []
             if not tool_calls:
-                final_answer = (msg.content or "").strip()
+                raw_content = re.sub(r"<think>[\s\S]*?</think>", "", msg.content or "", flags=re.IGNORECASE)
+                final_answer = raw_content.strip()
                 break
 
             # Append assistant tool-call message
@@ -214,8 +226,6 @@ class GenericAgentRunner:
                         "content": result,
                     }
                 )
-        else:
-            final_answer = (msg.content or "").strip()
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         cited = _extract_cited_sources(final_answer, retrieved)
