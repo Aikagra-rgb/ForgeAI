@@ -1702,3 +1702,81 @@ def test_qwen_thinking_empty_timeout_judge_fallback_and_error_formatting(monkeyp
     empty_chained.__cause__ = TimeoutError()
     assert format_exception_message(empty_chained) == "RuntimeError (caused by TimeoutError)"
     assert format_exception_message(ValueError("bad input")) == "bad input"
+
+
+def test_evaluate_agent_on_case_runs_on_main_thread_and_preserves_order(tmp_path: Path) -> None:
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from forgeai.llm import LLMClient
+    from forgeai.optimizer import evaluate_agent
+    from forgeai.schemas import (
+        AgentConfig,
+        EvalCase,
+        EvalSet,
+        FactCheck,
+        OutputContract,
+        RetrievalConfig,
+        RunBudget,
+        SystemPromptSections,
+    )
+
+    (tmp_path / "policy.txt").write_text("Policy rule applies.", encoding="utf-8")
+    cfg = AgentConfig(
+        agent_name="ThreadTest",
+        description="Test main-thread progress callbacks",
+        system_prompt=SystemPromptSections(role="r", instructions="i", guardrails="g", refusal_policy="p"),
+        retrieval_config=RetrievalConfig(),
+        output_contract=OutputContract(),
+    )
+    eval_set = EvalSet(
+        agent_name="ThreadTest",
+        cases=[
+            EvalCase(
+                id=f"c{i}",
+                category="answerable",
+                question=f"Question {i}?",
+                expected_source_docs=["policy.txt"],
+                expected_facts=["Policy rule applies."],
+            )
+            for i in range(1, 5)
+        ],
+    )
+
+    class _StaggeredLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            user_text = str(messages[-1]["content"])
+            for idx, delay in ((1, 0.08), (2, 0.05), (3, 0.02), (4, 0.0)):
+                if f"Question {idx}?" in user_text:
+                    time.sleep(delay)
+                    break
+            return SimpleNamespace(content="Policy rule applies. [Source: policy.txt]", tool_calls=None), 10, 5.0
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            return response_model.model_validate(
+                {
+                    "refused": False,
+                    "fact_checks": [FactCheck(fact="Policy rule applies.", present=True)],
+                    "grounded": True,
+                    "ungrounded_claim": "",
+                }
+            )
+
+    main_tid = threading.current_thread().ident
+    callback_tids: list[int | None] = []
+    callback_counts: list[int] = []
+
+    def _on_case(completed: int, total: int, case_id: str) -> None:
+        callback_tids.append(threading.current_thread().ident)
+        callback_counts.append(completed)
+
+    results = evaluate_agent(cfg, eval_set, str(tmp_path), _StaggeredLLM(), on_case=_on_case, max_workers=4)
+    assert callback_tids == [main_tid] * 4
+    assert callback_counts == [1, 2, 3, 4]
+    assert [r.case_id for r in results] == ["c1", "c2", "c3", "c4"]

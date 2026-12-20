@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import os
-import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Optional
 
 from pydantic import BaseModel
@@ -54,21 +53,24 @@ def evaluate_agent(
             results.append(result)
         return results
 
-    progress_lock = threading.Lock()
-    completed = 0
-
     def _run_one(case: EvalCase) -> JudgeResult:
-        nonlocal completed
         trace = runner.run(case.question)
-        result = judge_case(case, trace, judge_llm)
-        if on_case is not None:
-            with progress_lock:
-                completed += 1
-                on_case(completed, total, case.id)
-        return result
+        return judge_case(case, trace, judge_llm)
 
+    ordered: list[Optional[JudgeResult]] = [None] * total
+    completed = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(_run_one, eval_set.cases))
+        future_to_meta = {
+            pool.submit(_run_one, case): (idx, case.id)
+            for idx, case in enumerate(eval_set.cases)
+        }
+        for fut in as_completed(future_to_meta):
+            idx, case_id = future_to_meta[fut]
+            ordered[idx] = fut.result()
+            completed += 1
+            if on_case is not None:
+                on_case(completed, total, case_id)
+    return [r for r in ordered if r is not None]
 
 
 def _pass_rate(results: list[JudgeResult]) -> float:
