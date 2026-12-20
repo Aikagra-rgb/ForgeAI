@@ -70,7 +70,10 @@ TOOL_USE_SYSTEM_PROMPT = (
     "Given ONE document chunk and a target tool, write ONE standalone realistic user question "
     "that REQUIRES using that tool against the chunk's data (for `calculator`, ask for a total, "
     "percentage, surcharge, or unit computation; for `csv_lookup`, ask to look up a specific row/record by key), "
-    "plus 1-2 concise atomic `expected_facts` stating the exact expected inputs or result."
+    "plus 1-2 concise atomic `expected_facts` stating the exact expected inputs or result. "
+    "If Clarifying Rules or Policy Constraints are provided (e.g., flat per-session vs hourly fees, discount tiers, "
+    "or rounding rules), you MUST follow them strictly when writing the question and expected_facts. "
+    "Write arithmetic expressions clearly with explicit operators (e.g., 8 * 12 + 3 * 55 + 35 = 296)."
 )
 
 GENERATION_PROMPTS = {
@@ -154,6 +157,7 @@ def _generate_tool_use_cases(
     selected_tools: list[str],
     llm: LLMClient,
     seed: int = 42,
+    requirements: Optional[RequirementsDoc] = None,
 ) -> list[EvalCase]:
     """Generate up to 3 targeted evaluation cases exercising selected tools."""
     if not selected_tools:
@@ -162,6 +166,15 @@ def _generate_tool_use_cases(
     tool_set = [t for t in selected_tools if t in TOOL_DEFINITIONS]
     if not tool_set:
         return []
+
+    rules_block = ""
+    if requirements is not None:
+        rule_lines = [f"Agent Scope: {requirements.scope}"]
+        if requirements.clarifying_qa:
+            rule_lines.append("Clarifying Rules (MUST obey):")
+            for qa in requirements.clarifying_qa[:5]:
+                rule_lines.append(f"- Q: {qa.question} -> A: {qa.answer}")
+        rules_block = "\n".join(rule_lines) + "\n\n"
 
     csv_chunks = [c for c in chunks if c.filename.lower().endswith((".csv", ".tsv"))]
     numeric_chunks = [c for c in chunks if re.search(r"\d", c.text)]
@@ -178,6 +191,7 @@ def _generate_tool_use_cases(
                 {
                     "role": "user",
                     "content": (
+                        f"{rules_block}"
                         "Target Tool: calculator\n"
                         f"Source file: {chunk.filename} ({chunk.page_or_row})\n"
                         f"Chunk text:\n{chunk.text}"
@@ -252,6 +266,7 @@ def _generate_tool_use_cases(
                 {
                     "role": "user",
                     "content": (
+                        f"{rules_block}"
                         "Target Tool: csv_lookup\n"
                         f"Source file: {chunk.filename} ({chunk.page_or_row})\n"
                         f"Chunk text:\n{chunk.text}"
@@ -473,7 +488,7 @@ def _generate_eval_set_from_chunks(
             for idx, item in enumerate(enumerate(amb_chunks, start=1)):
                 futs[pool.submit(_build_ambiguous, item)] = ("amb", idx)
             if selected_tools:
-                futs[pool.submit(_generate_tool_use_cases, chunks, selected_tools, llm, seed)] = ("tool", 0)
+                futs[pool.submit(_generate_tool_use_cases, chunks, selected_tools, llm, seed, requirements)] = ("tool", 0)
             for fut in as_completed(futs):  # type: ignore[arg-type]
                 kind, idx = futs[fut]
                 res = fut.result()
@@ -499,7 +514,9 @@ def _generate_eval_set_from_chunks(
         cases.extend(_build_multi(item) for item in multi_pairs)
         cases.extend(_build_ambiguous(item) for item in enumerate(amb_chunks, start=1))
         if selected_tools:
-            cases.extend(_generate_tool_use_cases(chunks, selected_tools, llm, seed=seed))
+            cases.extend(
+                _generate_tool_use_cases(chunks, selected_tools, llm, seed=seed, requirements=requirements)
+            )
 
     return EvalSet(agent_name=requirements.agent_name, cases=cases)
 

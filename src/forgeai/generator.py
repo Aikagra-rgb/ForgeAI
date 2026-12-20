@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -30,6 +31,21 @@ class _ToolDecision(BaseModel):
 
 class _ToolSelectionAudit(BaseModel):
     decisions: list[_ToolDecision] = Field(min_length=1, max_length=4)
+
+
+_NEGATED_TOOL_JUSTIFICATION_RE = re.compile(
+    r"\b(?:"
+    r"unnecessary|not\s+needed|not\s+required|no\s+need\s+for|"
+    r"makes\s+no\s+mention\s+of|does\s+not\s+(?:mention|require|ask|need)|"
+    r"not\s+applicable|should\s+not\s+be\s+(?:attached|selected|enabled|used)|"
+    r"omit\s+this\s+tool|do\s+not\s+(?:attach|select|enable)"
+    r")\b",
+    re.I,
+)
+_WEATHER_SIGNAL_RE = re.compile(
+    r"\b(?:weather|forecast|temperature|meteorolog\w*|wind|rain|storm|humidity|climate)\b",
+    re.I,
+)
 
 
 def select_tools(
@@ -77,12 +93,30 @@ def select_tools(
     ]
 
     audit = llm.structured_chat(messages, _ToolSelectionAudit, temperature=0.0)
+    req_signal_text = " ".join(
+        [
+            requirements.brief,
+            requirements.scope,
+            *requirements.must_answer_topics,
+            *requirements.tool_supported_capabilities,
+        ]
+    )
+    refused_text = " ".join(requirements.must_refuse_topics)
+    cap_text = " ".join(requirements.tool_supported_capabilities)
+    weather_requested = bool(_WEATHER_SIGNAL_RE.search(req_signal_text)) and not (
+        bool(_WEATHER_SIGNAL_RE.search(refused_text)) and not bool(_WEATHER_SIGNAL_RE.search(cap_text))
+    )
     selected: list[ToolSelection] = []
     seen: set[str] = set()
     for decision in audit.decisions:
         if not decision.needed or decision.name in seen:
             continue
+        # Guard against small-model boolean inversions (needed=True with a negative justification)
+        if _NEGATED_TOOL_JUSTIFICATION_RE.search(decision.justification or ""):
+            continue
         if decision.name == "csv_lookup" and not has_csv:
+            continue
+        if decision.name == "open_meteo_weather" and not weather_requested:
             continue
         if decision.name in TOOL_DEFINITIONS:
             selected.append(ToolSelection(name=decision.name, justification=decision.justification))

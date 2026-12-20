@@ -2040,3 +2040,132 @@ def test_streamlit_entrypoint_auto_reloads_only_on_source_change(tmp_path: Path,
         for mod_name in list(sys.modules):
             if mod_name == "tmp_pkg" or mod_name.startswith("tmp_pkg."):
                 sys.modules.pop(mod_name, None)
+
+
+def test_select_tools_blocks_contradictory_justifications_and_unrequested_weather() -> None:
+    from forgeai.generator import select_tools
+    from forgeai.llm import LLMClient
+    from forgeai.schemas import CorpusManifest, DocProfile, RunBudget
+
+    manifest = CorpusManifest(
+        docs_dir="./docs",
+        total_files=1,
+        documents=[
+            DocProfile(
+                filename="lab_equipment_catalog.csv",
+                file_type="csv",
+                title="Lab Equipment Catalog",
+                word_count=50,
+                csv_columns=["asset_id", "hourly_fee_usd"],
+                csv_row_count=6,
+            )
+        ],
+    )
+    lab_req = RequirementsDoc(
+        brief="Answer lab safety policy, look up equipment fees from CSV, calculate totals, check today's date.",
+        agent_name="LabBot",
+        scope="Lab policy, CSV lookup, fee math, current date",
+        audience="Students",
+        tone="Helpful",
+        must_answer_topics=["Equipment fees"],
+        tool_supported_capabilities=["csv_lookup", "calculator", "current_date"],
+    )
+
+    class _ContradictoryAuditLLM(LLMClient):
+        def __init__(self, weather_justification: str) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+            self._wx_just = weather_justification
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            return response_model.model_validate(
+                {
+                    "decisions": [
+                        {"name": "csv_lookup", "needed": True, "justification": "CSV catalog lookup requested."},
+                        {"name": "calculator", "needed": True, "justification": "Fee totals requested."},
+                        {"name": "open_meteo_weather", "needed": True, "justification": self._wx_just},
+                        {"name": "current_date", "needed": True, "justification": "Today's date requested."},
+                    ]
+                }
+            )
+
+    # 1. Contradictory justification ("unnecessary" with needed=True) drops open_meteo_weather
+    sel1 = select_tools(
+        lab_req,
+        manifest,
+        _ContradictoryAuditLLM("The brief makes no mention of weather; this tool is unnecessary."),
+    )
+    assert [t.name for t in sel1] == ["csv_lookup", "calculator", "current_date"]
+
+    # 2. Even a positive justification cannot attach open_meteo_weather when brief doesn't ask for weather
+    sel2 = select_tools(
+        lab_req,
+        manifest,
+        _ContradictoryAuditLLM("Useful for general weather lookups."),
+    )
+    assert [t.name for t in sel2] == ["csv_lookup", "calculator", "current_date"]
+
+    # 3. Explicitly requested weather keeps open_meteo_weather
+    wx_req = lab_req.model_copy(
+        update={
+            "brief": lab_req.brief + " Also check live weather forecasts for outdoor drone tests.",
+            "tool_supported_capabilities": [*lab_req.tool_supported_capabilities, "open_meteo_weather"],
+        }
+    )
+    sel3 = select_tools(
+        wx_req,
+        manifest,
+        _ContradictoryAuditLLM("Live weather forecasts requested for outdoor drone tests."),
+    )
+    assert "open_meteo_weather" in [t.name for t in sel3]
+
+
+def test_tool_use_eval_gen_includes_clarifying_rules() -> None:
+    from forgeai.eval_gen import _generate_tool_use_cases
+    from forgeai.llm import LLMClient
+    from forgeai.schemas import ClarifyingQA, RunBudget
+
+    seen_prompts: list[str] = []
+
+    class _PromptCaptureLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            seen_prompts.append(str(messages[-1]["content"]))
+            return response_model.model_validate(
+                {
+                    "question": "What is 3 hours on OMAX ProtoMAX Waterjet plus flat consumable fee?",
+                    "expected_facts": ["3 * 55 + 35 = 200"],
+                    "rationale": "flat consumable fee",
+                }
+            )
+
+    req = RequirementsDoc(
+        brief="Calculate lab equipment session totals.",
+        agent_name="LabBot",
+        scope="Lab equipment cost calculations",
+        audience="Students",
+        tone="Clear",
+        clarifying_qa=[
+            ClarifyingQA(
+                question="Is consumable_fee_usd hourly or flat?",
+                answer="Flat per-session fee; never multiply consumable_fee_usd by hours.",
+            )
+        ],
+    )
+    chunks = [
+        DocumentChunk(
+            chunk_id="cat::1",
+            filename="lab_equipment_catalog.csv",
+            page_or_row="rows 1-6",
+            text="Row 1: OMAX ProtoMAX Waterjet | hourly_fee_usd: 55 | consumable_fee_usd: 35",
+        )
+    ]
+    cases = _generate_tool_use_cases(chunks, ["calculator"], _PromptCaptureLLM(), requirements=req)
+    assert len(cases) == 1
+    assert "Clarifying Rules (MUST obey):" in seen_prompts[0]
+    assert "Flat per-session fee; never multiply consumable_fee_usd by hours." in seen_prompts[0]
