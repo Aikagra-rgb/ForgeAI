@@ -1982,3 +1982,61 @@ def test_optimizer_reuses_retrieval_index_and_eval_gen_main_thread_progress(
     assert cats[15:18] == ["edge_multi_doc"] * 3
     assert cats[18:20] == ["edge_ambiguous"] * 2
     assert cats[20:] == ["tool_use"]
+
+
+def test_streamlit_entrypoint_auto_reloads_only_on_source_change(tmp_path: Path, monkeypatch) -> None:
+    import importlib
+    import os
+    import sys
+    import time
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    import streamlit_app
+
+    pkg_dir = tmp_path / "tmp_pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    mod_file = pkg_dir / "mod.py"
+    mod_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    cache_cleared = 0
+
+    def _clear_cache() -> None:
+        nonlocal cache_cleared
+        cache_cleared += 1
+
+    try:
+        reloaded1 = streamlit_app._ensure_fresh_forgeai_modules(
+            pkg_dir, pkg_name="tmp_pkg", clear_cache_fn=_clear_cache
+        )
+        mod_before = importlib.import_module("tmp_pkg.mod")
+        assert reloaded1 is False
+        assert cache_cleared == 0
+        assert mod_before.VALUE == 1
+
+        # Second call with unchanged files: no reload, identical module object
+        reloaded2 = streamlit_app._ensure_fresh_forgeai_modules(
+            pkg_dir, pkg_name="tmp_pkg", clear_cache_fn=_clear_cache
+        )
+        assert reloaded2 is False
+        assert cache_cleared == 0
+        assert sys.modules["tmp_pkg.mod"] is mod_before
+
+        # Modify source & bump mtime: triggers full reload and cache clear
+        mod_file.write_text("VALUE = 2\n", encoding="utf-8")
+        future_ts = time.time() + 10.0
+        os.utime(mod_file, (future_ts, future_ts))
+
+        reloaded3 = streamlit_app._ensure_fresh_forgeai_modules(
+            pkg_dir, pkg_name="tmp_pkg", clear_cache_fn=_clear_cache
+        )
+        mod_after = importlib.import_module("tmp_pkg.mod")
+        assert reloaded3 is True
+        assert cache_cleared == 1
+        assert mod_after.VALUE == 2
+        assert sys.modules["tmp_pkg.mod"] is not mod_before
+    finally:
+        for mod_name in list(sys.modules):
+            if mod_name == "tmp_pkg" or mod_name.startswith("tmp_pkg."):
+                sys.modules.pop(mod_name, None)

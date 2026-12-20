@@ -144,16 +144,33 @@ def main() -> None:
 
     with tab_factory:
         st.subheader("Build from a brief and document folder")
-        st.caption("Upload a new brief and its source documents, or use an existing local folder.")
+        st.caption("Upload documents and paste or upload a brief, or use an existing local folder.")
         input_mode = st.radio("Input source", ["Upload files", "Use local paths"], horizontal=True)
 
         brief_text = ""
         uploaded_docs = []
         local_docs_dir = ""
         if input_mode == "Upload files":
-            brief_upload = st.file_uploader("Brief (.txt or .md)", type=["txt", "md"], key="brief_upload")
-            if brief_upload is not None:
-                brief_text = brief_upload.getvalue().decode("utf-8", errors="replace").strip()
+            brief_upload = st.file_uploader(
+                "Brief (.txt or .md, optional if typed below)",
+                type=["txt", "md"],
+                key="brief_upload",
+            )
+            uploaded_brief_text = (
+                brief_upload.getvalue().decode("utf-8", errors="replace").strip()
+                if brief_upload is not None
+                else ""
+            )
+            typed_brief_text = st.text_area(
+                "Or paste/type brief directly",
+                value="",
+                placeholder="Describe what the agent should answer, which calculations/tools it needs, and what it must refuse...",
+                height=110,
+                key="upload_brief_text",
+            ).strip()
+            if uploaded_brief_text and typed_brief_text:
+                st.caption("Using uploaded brief file (clear the uploaded file to use the text box instead).")
+            brief_text = uploaded_brief_text or typed_brief_text
             uploaded_docs = st.file_uploader(
                 "Knowledge documents (.pdf, .csv, .tsv, .txt, .md, .docx, .xlsx, .json)",
                 type=["pdf", "csv", "tsv", "txt", "md", "docx", "xlsx", "json"],
@@ -231,7 +248,7 @@ def main() -> None:
                 out = _resolve_user_path(output_dir, must_exist=False, write=True)
                 if input_mode == "Upload files":
                     if not brief_text:
-                        raise ValueError("Upload a non-empty brief first.")
+                        raise ValueError("Upload a brief file or paste a brief in the text box first.")
                     if not uploaded_docs:
                         raise ValueError("Upload at least one source document.")
                     docs_dir = out / "input_documents" / uuid.uuid4().hex
