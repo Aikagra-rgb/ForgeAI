@@ -1611,3 +1611,94 @@ def test_runner_normalizes_reloaded_document_chunk(tmp_path: Path) -> None:
     assert len(trace.retrieved_chunks) == 1
     assert isinstance(trace.retrieved_chunks[0], DocumentChunk)
     assert trace.retrieved_chunks[0].filename == "policy.md"
+
+
+def test_qwen_thinking_empty_timeout_judge_fallback_and_error_formatting(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+    import pytest
+
+    from forgeai.llm import LLMClient, _should_disable_thinking, make_judge_client
+    from forgeai.schemas import RunBudget
+    from forgeai.ui_helpers import format_exception_message
+
+    monkeypatch.setattr("forgeai.llm.time.sleep", lambda _: None)
+    monkeypatch.delenv("FORGEAI_DISABLE_THINKING", raising=False)
+
+    # 1. _should_disable_thinking covers qwen3, qwen4, nemotron-3 and respects env override
+    assert _should_disable_thinking("qwen/qwen4-35b-a3b") is True
+    assert _should_disable_thinking("qwen/qwen3-8b") is True
+    assert _should_disable_thinking("nvidia/nemotron-3.5-bolt-e4b") is True
+    assert _should_disable_thinking("qwen2.5:7b-instruct") is False
+    monkeypatch.setenv("FORGEAI_DISABLE_THINKING", "0")
+    assert _should_disable_thinking("qwen/qwen4-35b-a3b") is False
+    monkeypatch.delenv("FORGEAI_DISABLE_THINKING", raising=False)
+
+    # 2. Empty-string httpx.ReadTimeout("") retries and raises non-empty TimeoutError when exhausted
+    class _EmptyTimeoutComp:
+        def __init__(self, fail_count: int) -> None:
+            self.calls = 0
+            self.fail_count = fail_count
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if self.calls <= self.fail_count:
+                raise httpx.ReadTimeout("")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="recovered", tool_calls=None))],
+                usage=SimpleNamespace(total_tokens=9),
+            )
+
+    llm_ok = LLMClient(model="qwen/qwen4-35b-a3b", budget=RunBudget(max_tokens=10000))
+    ok_comp = _EmptyTimeoutComp(fail_count=1)
+    llm_ok.client = SimpleNamespace(chat=SimpleNamespace(completions=ok_comp))
+    msg, tokens, _ = llm_ok.chat([{"role": "user", "content": "hi"}])
+    assert msg.content == "recovered" and tokens == 9 and ok_comp.calls == 2
+
+    llm_fail = LLMClient(model="qwen/qwen4-35b-a3b", timeout=30, budget=RunBudget(max_tokens=10000))
+    fail_comp = _EmptyTimeoutComp(fail_count=5)
+    llm_fail.client = SimpleNamespace(chat=SimpleNamespace(completions=fail_comp))
+    with pytest.raises(TimeoutError, match="timed out after 30s"):
+        llm_fail.chat([{"role": "user", "content": "hi"}])
+    assert fail_comp.calls == 3
+
+    # 3. make_judge_client sets fallback_model and falls back to primary model on HTTP 410
+    monkeypatch.setenv("FORGEAI_JUDGE_MODEL", "meta/llama-3.3-70b-instruct")
+    base_llm = LLMClient(model="qwen/qwen4-35b-a3b", api_key="k", budget=RunBudget(max_tokens=10000))
+    judge_llm = make_judge_client(base_llm)
+    assert judge_llm.model == "meta/llama-3.3-70b-instruct"
+    assert judge_llm.fallback_model == "qwen/qwen4-35b-a3b"
+
+    seen_models: list[str] = []
+    seen_extra: list[object] = []
+
+    class _RetiredJudgeComp:
+        def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            seen_extra.append(kwargs.get("extra_body"))
+            if kwargs["model"] == "meta/llama-3.3-70b-instruct":
+                raise RuntimeError("Error code: 410")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="fallback ok", tool_calls=None))],
+                usage=SimpleNamespace(total_tokens=11),
+            )
+
+    judge_llm.client = SimpleNamespace(chat=SimpleNamespace(completions=_RetiredJudgeComp()))
+    j_msg, j_tokens, _ = judge_llm.chat([{"role": "user", "content": "judge"}])
+    assert j_msg.content == "fallback ok" and j_tokens == 11
+    assert seen_models == ["meta/llama-3.3-70b-instruct", "qwen/qwen4-35b-a3b"]
+    assert seen_extra[1] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert judge_llm.model == "qwen/qwen4-35b-a3b"
+    assert judge_llm.fallback_model is None
+    monkeypatch.delenv("FORGEAI_JUDGE_MODEL", raising=False)
+
+    # 4. format_exception_message never returns empty text
+    assert format_exception_message(TimeoutError()) == "TimeoutError"
+    chained = RuntimeError()
+    chained.__cause__ = ValueError("boom")
+    assert format_exception_message(chained) == "RuntimeError: boom"
+    empty_chained = RuntimeError()
+    empty_chained.__cause__ = TimeoutError()
+    assert format_exception_message(empty_chained) == "RuntimeError (caused by TimeoutError)"
+    assert format_exception_message(ValueError("bad input")) == "bad input"

@@ -11,8 +11,23 @@ import time
 from typing import Any, Optional, Type, TypeVar
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
 from pydantic import BaseModel, ValidationError
+
+try:
+    import httpx
+
+    _HTTPX_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (httpx.TimeoutException,)
+    _HTTPX_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (httpx.TransportError,)
+except ImportError:
+    _HTTPX_TIMEOUT_ERRORS = ()
+    _HTTPX_TRANSPORT_ERRORS = ()
 
 from forgeai.schemas import RunBudget
 
@@ -76,7 +91,7 @@ def _should_disable_thinking(model: str) -> bool:
         return True
     if override in {"0", "false", "no", "off"}:
         return False
-    return "nemotron-3" in (model or "").lower()
+    return any(tok in (model or "").lower() for tok in ("nemotron-3", "qwen3", "qwen4"))
 
 
 class LLMClient:
@@ -90,10 +105,12 @@ class LLMClient:
         budget: Optional[RunBudget] = None,
         timeout: Optional[float] = None,
         enforce_budget: bool = True,
+        fallback_model: Optional[str] = None,
     ) -> None:
         self.base_url = base_url or os.getenv("FORGEAI_BASE_URL", "http://localhost:11434/v1")
         self.api_key = api_key or os.getenv("FORGEAI_API_KEY", "ollama")
         self.model = model or os.getenv("FORGEAI_MODEL", "qwen2.5:7b-instruct")
+        self.fallback_model = fallback_model
         self.timeout = (
             float(timeout)
             if timeout is not None
@@ -169,6 +186,20 @@ class LLMClient:
                 break
             except Exception as exc:
                 err_str = str(exc).lower()
+                # Fallback to primary model if a configured judge model is retired (410) or missing (404)
+                if (
+                    getattr(self, "fallback_model", None)
+                    and self.fallback_model != self.model
+                    and any(tok in err_str for tok in ("410", "404", "gone", "not found"))
+                ):
+                    self.model = str(self.fallback_model)
+                    self.fallback_model = None
+                    kwargs["model"] = self.model
+                    if _should_disable_thinking(self.model):
+                        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                    else:
+                        kwargs.pop("extra_body", None)
+                    continue
                 # Fallback if provider rejects extra_body / chat_template_kwargs
                 if "extra_body" in kwargs and any(
                     tok in err_str
@@ -195,17 +226,31 @@ class LLMClient:
                     kwargs.pop("tools", None)
                     kwargs.pop("tool_choice", None)
                     continue
-                is_timeout = ("timeout" in err_str) or ("timed out" in err_str)
+                is_timeout = (
+                    isinstance(exc, (TimeoutError, APITimeoutError, *_HTTPX_TIMEOUT_ERRORS))
+                    or ("timeout" in err_str)
+                    or ("timed out" in err_str)
+                )
                 if is_timeout:
                     if timeout_retries < 2 and attempt < 5:
                         wait_s = min(8.0, 2.0 * (2**timeout_retries))
                         timeout_retries += 1
                         time.sleep(wait_s)
                         continue
+                    if not str(exc).strip():
+                        raise TimeoutError(
+                            f"LLM request to '{self.model}' timed out after {self.timeout:.0f}s ({type(exc).__name__})"
+                        ) from exc
                     raise
-                is_transient = any(
-                    tok in err_str
-                    for tok in ("429", "rate limit", "too many requests", "502", "503", "504", "connection")
+                is_transient = (
+                    isinstance(
+                        exc,
+                        (APIConnectionError, RateLimitError, InternalServerError, *_HTTPX_TRANSPORT_ERRORS),
+                    )
+                    or any(
+                        tok in err_str
+                        for tok in ("429", "rate limit", "too many requests", "502", "503", "504", "connection")
+                    )
                 )
                 if is_transient and attempt < 5:
                     wait_s = min(30.0, 2.0 * (2**attempt))
@@ -215,6 +260,10 @@ class LLMClient:
                         wait_s = (val / 1000.0 if m_wait.group(2) == "ms" else val) + 1.0
                     time.sleep(min(wait_s, 65.0))
                     continue
+                if not str(exc).strip():
+                    raise RuntimeError(
+                        f"LLM request to '{self.model}' failed with {type(exc).__name__}"
+                    ) from exc
                 raise
 
         if resp is None:
@@ -360,6 +409,7 @@ def make_judge_client(base_llm: LLMClient) -> LLMClient:
         budget=base_llm.budget,
         timeout=getattr(base_llm, "timeout", None),
         enforce_budget=getattr(base_llm, "enforce_budget", True),
+        fallback_model=base_llm.model if judge_model != base_llm.model else None,
     )
     if getattr(base_llm, "_budget_lock", None) is not None:
         judge_llm._budget_lock = base_llm._budget_lock

@@ -135,6 +135,10 @@ def run_factory(
         min_cases=min_eval_cases,
         selected_tools=[t.name for t in base_config.selected_tools],
         max_workers=max_workers,
+        progress_cb=lambda frac, msg: bar(
+            0.30 + 0.11 * max(0.0, min(1.0, frac)),
+            f"Stage 4/6: {msg}",
+        ),
     )
     _write_json(out / "eval_set_raw.json", raw_eval_set)
     _write_json(out / "eval_set.json", eval_set)

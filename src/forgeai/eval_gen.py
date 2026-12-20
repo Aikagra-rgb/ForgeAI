@@ -6,7 +6,7 @@ import os
 import random
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from typing import Callable, Optional
 
 from pydantic import BaseModel, Field
 
@@ -286,10 +286,12 @@ def _generate_eval_set_from_chunks(
     seed: int = 42,
     selected_tools: Optional[list[str]] = None,
     max_workers: Optional[int] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> EvalSet:
     if not chunks:
         raise ValueError("No chunks available for eval generation")
 
+    emit = progress_cb or (lambda _frac, _msg: None)
     workers = _resolve_concurrency(max_workers)
     n_answerable = max(10, min_cases - 10)
     n_refusal = 5
@@ -299,6 +301,7 @@ def _generate_eval_set_from_chunks(
     cases: list[EvalCase] = []
 
     # 1. Answerable cases (chunk-first)
+    emit(0.05, "Generating answerable eval cases...")
     sampled = _sample_chunks_balanced(chunks, n_answerable, seed=seed)
 
     def _build_answerable(item: tuple[int, DocumentChunk]) -> EvalCase:
@@ -335,6 +338,7 @@ def _generate_eval_set_from_chunks(
         cases.extend(_build_answerable(item) for item in enumerate(sampled, start=1))
 
     # 2. Out-of-scope refusal cases
+    emit(0.35, "Generating refusal, multi-doc, ambiguous & tool cases...")
     refusal_parsed = llm.structured_chat(
         messages=[
             {"role": "system", "content": REFUSAL_SYSTEM_PROMPT},
@@ -740,8 +744,11 @@ def validate_eval_set(
     llm: LLMClient,
     requirements: Optional[RequirementsDoc] = None,
     max_workers: Optional[int] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> tuple[EvalSet, EvalValidationReport]:
     """Validate non-refusal facts against cited chunks and sanity-check refusal cases."""
+    emit = progress_cb or (lambda _frac, _msg: None)
+    emit(0.55, "Validating refusal & non-refusal eval cases against source chunks...")
     judge_llm = make_judge_client(llm)
     workers = _resolve_concurrency(max_workers)
 
@@ -833,6 +840,7 @@ def generate_and_validate_eval_set(
     seed: int = 42,
     selected_tools: Optional[list[str]] = None,
     max_workers: Optional[int] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> tuple[EvalSet, EvalValidationReport, EvalSet]:
     """Generate >=20 chunk-grounded cases, validate every non-refusal fact, and return both validated and raw eval sets.
 
@@ -841,6 +849,7 @@ def generate_and_validate_eval_set(
         report: EvalValidationReport with stats on what was kept/dropped/regenerated
         raw_eval: EvalSet before validation (preserved for reviewer to judge validation impact)
     """
+    emit = progress_cb or (lambda _frac, _msg: None)
     chunks = chunk_corpus(docs_dir, chunk_size=650, chunk_overlap=120)
     raw_eval = _generate_eval_set_from_chunks(
         requirements,
@@ -850,6 +859,7 @@ def generate_and_validate_eval_set(
         seed=seed,
         selected_tools=selected_tools,
         max_workers=max_workers,
+        progress_cb=emit,
     )
     chunks_by_id = {c.chunk_id: c for c in chunks}
     validated_eval, report = validate_eval_set(
@@ -858,6 +868,8 @@ def generate_and_validate_eval_set(
         llm,
         requirements=requirements,
         max_workers=max_workers,
+        progress_cb=emit,
     )
+    emit(1.0, "Validated eval set ready.")
     # Preserve raw eval with original generation prompts for reviewer analysis
     return validated_eval, report, raw_eval

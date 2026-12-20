@@ -270,3 +270,18 @@ def prune_old_sessions(sessions_root: Path, max_age_hours: float = 24.0) -> int:
         except OSError:
             continue
     return removed
+
+
+def format_exception_message(exc: BaseException) -> str:
+    """Return a non-empty, user-readable description of an exception."""
+    msg = str(exc).strip()
+    name = type(exc).__name__
+    if msg:
+        return msg
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause is not None:
+        cause_msg = str(cause).strip()
+        if cause_msg:
+            return f"{name}: {cause_msg}"
+        return f"{name} (caused by {type(cause).__name__})"
+    return name

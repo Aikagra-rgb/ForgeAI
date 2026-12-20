@@ -25,6 +25,7 @@ from forgeai.ui_helpers import (
     discover_built_agents,
     docs_signature,
     format_chat_markdown,
+    format_exception_message,
     is_hosted_mode,
     prune_old_sessions,
     safe_filename,
@@ -284,7 +285,7 @@ def main() -> None:
                         "gaps": [g.requested_topic for g in requirements.unsupported_gaps],
                     }
             except Exception as exc:
-                st.error(f"Build failed: {exc}")
+                st.error(f"Build failed: {format_exception_message(exc)}")
 
         for warn_msg in st.session_state.get("profile_warnings") or []:
             st.warning(warn_msg)
@@ -337,7 +338,7 @@ def main() -> None:
                     st.session_state.pending_manifest = None
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"Could not draft requirements: {exc}")
+                    st.error(f"Could not draft requirements: {format_exception_message(exc)}")
 
         if st.session_state.pending_requirements:
             st.subheader("Human checkpoint")
@@ -403,7 +404,7 @@ def main() -> None:
                     st.session_state.pending_input_fingerprint = None
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"Could not complete build: {exc}")
+                    st.error(f"Could not complete build: {format_exception_message(exc)}")
 
         result = st.session_state.factory_finished
         if result:
@@ -573,7 +574,7 @@ def main() -> None:
                 )
                 st.rerun()
             except Exception as exc:
-                st.error(f"Could not run agent: {exc}")
+                st.error(f"Could not run agent: {format_exception_message(exc)}")
 
     with tab_regression:
         st.subheader("Regression evaluation")
@@ -641,7 +642,7 @@ def main() -> None:
                 with st.expander("Raw Regression Scorecard JSON"):
                     st.json(scorecard.model_dump(mode="json"))
             except Exception as exc:
-                st.error(f"Regression failed: {exc}")
+                st.error(f"Regression failed: {format_exception_message(exc)}")
 
     with tab_baseline:
         st.subheader("Factory vs. Human Baseline")
@@ -694,7 +695,7 @@ def main() -> None:
                 b3.metric("Eval Cases", f"{fac_sc.total_cases}")
                 st.markdown(comp_report_path.read_text(encoding="utf-8"))
             except Exception as exc:
-                st.error(f"Baseline comparison failed: {exc}")
+                st.error(f"Baseline comparison failed: {format_exception_message(exc)}")
         elif existing_comp is not None and existing_comp.exists():
             st.info(f"Showing saved comparison report from `{existing_comp}`.")
             st.markdown(existing_comp.read_text(encoding="utf-8"))
