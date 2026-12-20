@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import sys
 import uuid
@@ -20,17 +21,23 @@ from forgeai.pipeline import run_baseline_comparison, run_factory, run_regressio
 from forgeai.runner import GenericAgentRunner
 from forgeai.schemas import AgentConfig, ClarifyingQA, DocumentChunk, RequirementsDoc, Scorecard
 from forgeai.ui_helpers import (
+    ALLOWED_BRIEF_EXTENSIONS,
+    MAX_BRIEF_CHARS,
+    MAX_CHAT_CHARS,
     build_artifact_bundle_zip,
     compute_input_fingerprint,
     discover_built_agents,
     docs_signature,
     format_chat_markdown,
     format_exception_message,
+    generate_session_id,
     is_hosted_mode,
+    log_security_event,
     prune_old_sessions,
     safe_filename,
     validate_endpoint_url,
     validate_safe_path,
+    validate_uploaded_files,
 )
 
 # Bridge Streamlit Cloud secrets (if present) into environment variables for LLMClient
@@ -49,7 +56,10 @@ for _secret_key in (
     "FORGEAI_EMBEDDING_BATCH_SIZE",
     "FORGEAI_DISABLE_THINKING",
     "FORGEAI_HOSTED_MODE",
+    "FORGEAI_ACCESS_TOKEN",
     "FORGEAI_MAX_SESSION_BUILDS",
+    "FORGEAI_MAX_SESSION_ANALYZES",
+    "FORGEAI_MAX_SESSION_CHATS",
 ):
     if _secret_key not in os.environ:
         try:
@@ -92,10 +102,27 @@ def main() -> None:
     st.title("ForgeAI — The Agent That Builds Agents")
 
     hosted_mode = is_hosted_mode()
-    read_roots = [Path("./demos").resolve(), Path("./output").resolve()]
-    write_roots = [Path("./output").resolve()]
+    access_token = os.getenv("FORGEAI_ACCESS_TOKEN", "").strip()
+    if access_token and not st.session_state.get("_access_granted"):
+        st.info("This ForgeAI instance is protected. Enter the access token to continue.")
+        supplied = st.text_input("Access token", type="password", key="forgeai_access_token_input").strip()
+        if st.button("Unlock", type="primary", key="forgeai_access_unlock"):
+            if supplied and hmac.compare_digest(supplied.encode("utf-8"), access_token.encode("utf-8")):
+                st.session_state._access_granted = True
+                st.rerun()
+            log_security_event("failed_access_token")
+            st.error("Invalid access token.")
+        st.stop()
+
     if "session_id" not in st.session_state:
-        st.session_state.session_id = uuid.uuid4().hex[:8]
+        st.session_state.session_id = generate_session_id()
+    if hosted_mode:
+        session_root = (Path("./output/sessions") / st.session_state.session_id).resolve()
+        read_roots = [Path("./demos").resolve(), session_root]
+        write_roots = [session_root]
+    else:
+        read_roots = [Path("./demos").resolve(), Path("./output").resolve()]
+        write_roots = [Path("./output").resolve()]
     if hosted_mode and not st.session_state.get("_sessions_pruned"):
         prune_old_sessions(Path("./output/sessions"), max_age_hours=24.0)
         st.session_state._sessions_pruned = True
@@ -136,7 +163,21 @@ def main() -> None:
             api_key=override_key or None,
             model=override_model or None,
             enforce_budget=enforce_budget,
+            follow_redirects=not (hosted_mode and bool(override_url)),
         )
+
+    def _enforce_rate_limit(state_key: str, env_key: str, default_limit: int, label: str) -> None:
+        if not hosted_mode or override_key:
+            return
+        limit = max(1, int(os.getenv(env_key, str(default_limit))))
+        used = int(st.session_state.get(state_key, 0))
+        if used >= limit:
+            log_security_event("rate_limit_exceeded", bucket=state_key, used=used, limit=limit)
+            raise RuntimeError(
+                f"Hosted session limit reached ({limit} {label} per session). "
+                "Supply your own API key in the sidebar override to continue."
+            )
+        st.session_state[state_key] = used + 1
 
     tab_factory, tab_chat, tab_regression, tab_baseline = st.tabs(
         ["1. Build Agent", "2. Run Agent", "3. Regression", "4. Factory vs Baseline"]
@@ -247,24 +288,29 @@ def main() -> None:
             try:
                 out = _resolve_user_path(output_dir, must_exist=False, write=True)
                 if input_mode == "Upload files":
+                    if brief_upload is not None:
+                        brief_name = safe_filename(brief_upload.name)
+                        if Path(brief_name).suffix.lower() not in ALLOWED_BRIEF_EXTENSIONS:
+                            raise ValueError("Brief file must be a .txt or .md file.")
+                        if len(brief_upload.getvalue()) > 2 * 1024 * 1024:
+                            raise ValueError("Brief file exceeds the 2 MB limit.")
                     if not brief_text:
                         raise ValueError("Upload a brief file or paste a brief in the text box first.")
-                    if not uploaded_docs:
-                        raise ValueError("Upload at least one source document.")
+                    if len(brief_text) > MAX_BRIEF_CHARS:
+                        raise ValueError(f"Brief exceeds maximum length ({MAX_BRIEF_CHARS:,} characters).")
+                    validated_files = validate_uploaded_files(uploaded_docs)
                     docs_dir = out / "input_documents" / uuid.uuid4().hex
                     docs_dir.mkdir(parents=True, exist_ok=True)
-                    seen: set[str] = set()
-                    for upload in uploaded_docs:
-                        filename = safe_filename(upload.name)
-                        if filename in seen:
-                            raise ValueError(f"Duplicate uploaded filename: {filename}")
-                        seen.add(filename)
-                        (docs_dir / filename).write_bytes(upload.getvalue())
+                    for filename, raw_bytes in validated_files:
+                        (docs_dir / filename).write_bytes(raw_bytes)
                     (out / "input_brief.txt").write_text(brief_text, encoding="utf-8")
                 else:
                     docs_dir = _resolve_user_path(local_docs_dir, must_exist=True)
                     if not brief_text.strip():
                         raise ValueError("Enter a brief.")
+                    if len(brief_text) > MAX_BRIEF_CHARS:
+                        raise ValueError(f"Brief exceeds maximum length ({MAX_BRIEF_CHARS:,} characters).")
+                _enforce_rate_limit("session_analyzes_count", "FORGEAI_MAX_SESSION_ANALYZES", 10, "intake analyses")
                 analyze_bar = st.progress(0.15, text="15% — Profiling documents...")
                 manifest = profile_corpus(str(docs_dir))
                 st.session_state.profile_warnings = manifest.warnings
@@ -337,6 +383,7 @@ def main() -> None:
                 try:
                     if st.session_state.pending_input_fingerprint != current_fingerprint:
                         raise ValueError("Inputs changed — please re-run analysis.")
+                    _enforce_rate_limit("session_analyzes_count", "FORGEAI_MAX_SESSION_ANALYZES", 10, "intake analyses")
                     qa_pairs = [
                         ClarifyingQA(
                             question=q,
@@ -389,13 +436,7 @@ def main() -> None:
                 try:
                     if st.session_state.pending_input_fingerprint != current_fingerprint:
                         raise ValueError("Inputs changed since analysis. Re-analyze before building.")
-                    max_session_builds = int(os.getenv("FORGEAI_MAX_SESSION_BUILDS", "3"))
-                    builds_count = int(st.session_state.get("session_builds_count", 0))
-                    if hosted_mode and not override_key and builds_count >= max_session_builds:
-                        raise RuntimeError(
-                            f"Hosted session limit reached ({max_session_builds} builds per session). "
-                            "Supply your own API key in the sidebar override to continue building."
-                        )
+                    _enforce_rate_limit("session_builds_count", "FORGEAI_MAX_SESSION_BUILDS", 3, "builds/evaluations")
                     approved = RequirementsDoc.model_validate_json(edited_requirements)
                     inputs = st.session_state.build_inputs
                     progress_bar = st.progress(0.0, text="Starting build...")
@@ -406,7 +447,6 @@ def main() -> None:
                         progress_bar.progress(clamped, text=f"{int(clamped * 100)}% — {msg}")
                         status_caption.caption(msg)
 
-                    st.session_state.session_builds_count = builds_count + 1
                     cfg, scorecard, report_path = run_factory(
                         brief=inputs["brief"], docs_dir=inputs["docs_dir"], output_dir=inputs["output_dir"],
                         unattended=True, tournament=tournament, max_iterations=max_iterations,
@@ -537,6 +577,9 @@ def main() -> None:
                                 st.text(ch["text"][:600])
         if prompt := st.chat_input("Ask the generated agent a question..."):
             try:
+                if len(prompt) > MAX_CHAT_CHARS:
+                    raise ValueError(f"Message exceeds maximum length ({MAX_CHAT_CHARS:,} characters).")
+                _enforce_rate_limit("session_chats_count", "FORGEAI_MAX_SESSION_CHATS", 40, "chat messages")
                 cfg_file = _resolve_user_path(cfg_path, must_exist=True)
                 resolved_docs_dir = _resolve_user_path(chat_docs_dir, must_exist=True)
                 cfg = AgentConfig.model_validate_json(cfg_file.read_text(encoding="utf-8"))
@@ -617,6 +660,7 @@ def main() -> None:
             try:
                 reg_docs_path = _resolve_user_path(regression_docs, must_exist=True)
                 reg_art_path = _resolve_user_path(regression_artifacts, must_exist=True)
+                _enforce_rate_limit("session_builds_count", "FORGEAI_MAX_SESSION_BUILDS", 3, "builds/evaluations")
                 reg_progress = st.progress(0.0, text="Starting regression evaluation...")
                 reg_caption = st.empty()
 
@@ -701,6 +745,7 @@ def main() -> None:
                 b_cfg_path = _resolve_user_path(baseline_cfg_path, must_exist=True)
                 b_docs_path = _resolve_user_path(baseline_docs_dir, must_exist=True)
                 b_art_path = _resolve_user_path(baseline_artifacts_dir, must_exist=True)
+                _enforce_rate_limit("session_builds_count", "FORGEAI_MAX_SESSION_BUILDS", 3, "builds/evaluations")
                 comp_bar = st.progress(0.0, text="Starting baseline comparison...")
                 comp_caption = st.empty()
 

@@ -2229,3 +2229,101 @@ def test_runner_synthesizes_final_answer_after_max_tool_rounds(tmp_path: Path) -
     assert len(trace.tool_calls) == 2
     assert trace.answer == "Total cost is $211 [Source: catalog.csv]."
     assert "catalog.csv" in trace.cited_sources
+
+
+def test_security_redaction_url_creds_upload_validation_and_session_id(monkeypatch) -> None:
+    import pytest
+
+    from forgeai.ui_helpers import (
+        format_exception_message,
+        generate_session_id,
+        redact_secrets,
+        validate_endpoint_url,
+        validate_uploaded_files,
+    )
+
+    monkeypatch.setenv("FORGEAI_API_KEY", "custom-secret-value-987654")
+    raw = "Auth failed: Bearer abc.def.ghi nvapi-1234567890 sk-abcdef123456 gsk_9988776655 custom-secret-value-987654"
+    scrubbed = redact_secrets(raw)
+    for leak in ("abc.def.ghi", "nvapi-1234567890", "sk-abcdef123456", "gsk_9988776655", "custom-secret-value-987654"):
+        assert leak not in scrubbed
+    assert "nvapi-1234567890" not in format_exception_message(RuntimeError("Error nvapi-1234567890"))
+
+    with pytest.raises(ValueError, match="embedded credentials"):
+        validate_endpoint_url("https://user:pass@api.example.com/v1", hosted=True, resolve_dns=False)
+
+    sid = generate_session_id()
+    assert len(sid) == 24 and all(ch in "0123456789abcdef" for ch in sid)
+
+    class _FakeUpload:
+        def __init__(self, name: str, data: bytes) -> None:
+            self.name = name
+            self._data = data
+
+        def getvalue(self) -> bytes:
+            return self._data
+
+    assert validate_uploaded_files([_FakeUpload("doc.md", b"hello")]) == [("doc.md", b"hello")]
+    with pytest.raises(ValueError, match="Unsupported file type"):
+        validate_uploaded_files([_FakeUpload("evil.exe", b"mz")])
+    with pytest.raises(ValueError, match="Duplicate"):
+        validate_uploaded_files([_FakeUpload("doc.md", b"a"), _FakeUpload("doc.md", b"b")])
+    with pytest.raises(ValueError, match="Too many uploaded files"):
+        validate_uploaded_files([_FakeUpload(f"f{i}.txt", b"x") for i in range(21)])
+    with pytest.raises(ValueError, match="per-file limit"):
+        validate_uploaded_files([_FakeUpload("big.txt", b"x" * 10)], max_single_bytes=5)
+    with pytest.raises(ValueError, match="Total upload size"):
+        validate_uploaded_files(
+            [_FakeUpload("a.txt", b"x" * 6), _FakeUpload("b.txt", b"y" * 6)],
+            max_single_bytes=10,
+            max_total_bytes=10,
+        )
+
+
+def test_ingestion_blocks_zip_bomb_and_xml_entities_and_calculator_bounds(tmp_path: Path) -> None:
+    import zipfile
+
+    import pytest
+
+    from forgeai.ingestion import _MAX_XML_MEMBER_BYTES, _extract_docx_text
+
+    # 1. XXE / DOCTYPE blocked in .docx
+    xxe_docx = tmp_path / "xxe.docx"
+    xxe_xml = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><w:document/>'
+    with zipfile.ZipFile(xxe_docx, "w") as zf:
+        zf.writestr("word/document.xml", xxe_xml)
+    with pytest.raises(ValueError, match="DOCTYPE/ENTITY"):
+        _extract_docx_text(xxe_docx)
+
+    # 2. Oversized uncompressed XML blocked in .docx
+    bomb_docx = tmp_path / "bomb.docx"
+    with zipfile.ZipFile(bomb_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", b"a" * (_MAX_XML_MEMBER_BYTES + 1024))
+    with pytest.raises(ValueError, match="size limit"):
+        _extract_docx_text(bomb_docx)
+
+    # 3. Calculator rejects excessively long or complex expressions
+    assert "maximum length" in execute_tool("calculator", {"expression": "1+" * 150 + "1"})
+    assert "maximum complexity" in execute_tool("calculator", {"expression": "+".join(["1"] * 55)})
+
+
+def test_hosted_session_isolation_prevents_cross_session_discovery_and_access(tmp_path: Path) -> None:
+    import pytest
+
+    from forgeai.ui_helpers import discover_built_agents, validate_safe_path
+
+    demos = tmp_path / "demos" / "d1" / "output"
+    sess_a = tmp_path / "output" / "sessions" / "sess_a"
+    sess_b = tmp_path / "output" / "sessions" / "sess_b"
+    for d in (demos, sess_a, sess_b):
+        d.mkdir(parents=True)
+        (d / "agent_config.json").write_text("{}", encoding="utf-8")
+
+    allowed_read = [tmp_path / "demos", sess_a]
+    discovered = [cfg_p for _, cfg_p, _ in discover_built_agents(allowed_read)]
+    assert str((demos / "agent_config.json").resolve()) in discovered
+    assert str((sess_a / "agent_config.json").resolve()) in discovered
+    assert str((sess_b / "agent_config.json").resolve()) not in discovered
+
+    with pytest.raises(ValueError, match="outside permitted directories"):
+        validate_safe_path(str(sess_b / "agent_config.json"), allowed_read, must_exist=True)

@@ -1,4 +1,7 @@
 .env
+.streamlit/secrets.toml
+*.pem
+*.key
 __pycache__/
 *.py[cod]
 *$py.class

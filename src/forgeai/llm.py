@@ -106,6 +106,7 @@ class LLMClient:
         timeout: Optional[float] = None,
         enforce_budget: bool = True,
         fallback_model: Optional[str] = None,
+        follow_redirects: bool = True,
     ) -> None:
         self.base_url = base_url or os.getenv("FORGEAI_BASE_URL", "http://localhost:11434/v1")
         self.api_key = api_key or os.getenv("FORGEAI_API_KEY", "ollama")
@@ -118,12 +119,15 @@ class LLMClient:
         )
         self.enforce_budget = enforce_budget
         self._budget_lock = threading.Lock()
-        self.client = OpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key,
-            timeout=self.timeout,
-            max_retries=0,
-        )
+        client_kwargs: dict[str, Any] = {
+            "base_url": self.base_url,
+            "api_key": self.api_key,
+            "timeout": self.timeout,
+            "max_retries": 0,
+        }
+        if not follow_redirects and _HTTPX_TIMEOUT_ERRORS:
+            client_kwargs["http_client"] = httpx.Client(follow_redirects=False, timeout=self.timeout)
+        self.client = OpenAI(**client_kwargs)
         self.budget = budget or RunBudget(
             max_tokens=int(os.getenv("FORGEAI_MAX_TOKENS", "400000")),
             max_latency_seconds=float(os.getenv("FORGEAI_MAX_LATENCY_SECONDS", "1200")),

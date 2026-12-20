@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import ipaddress
+import logging
 import os
 import re
+import secrets
 import shutil
 import socket
 import time
@@ -14,6 +16,107 @@ import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+SECURITY_LOGGER = logging.getLogger("forgeai.security")
+
+ALLOWED_BRIEF_EXTENSIONS = {".txt", ".md"}
+ALLOWED_DOC_EXTENSIONS = {".pdf", ".csv", ".tsv", ".txt", ".md", ".docx", ".xlsx", ".json"}
+MAX_UPLOAD_FILES = 20
+MAX_SINGLE_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_TOTAL_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_BRIEF_CHARS = 20_000
+MAX_CHAT_CHARS = 4_000
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+=/:]+"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bgsk_[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bghp_[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bAIza[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"(?i)\b(api[_-]?key|token|authorization)\s*[:=]\s*['\"]?([^\s,'\"]{6,})['\"]?"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub API keys, bearer tokens, and known secret env values from logs/messages."""
+    if not text:
+        return ""
+    cleaned = text
+    for env_key in ("FORGEAI_API_KEY", "FORGEAI_JUDGE_API_KEY", "FORGEAI_ACCESS_TOKEN"):
+        secret_val = (os.getenv(env_key) or "").strip()
+        if len(secret_val) >= 8 and secret_val.lower() != "ollama":
+            cleaned = cleaned.replace(secret_val, "[REDACTED]")
+    cleaned = _SECRET_PATTERNS[0].sub("Bearer [REDACTED]", cleaned)
+    for pat in _SECRET_PATTERNS[1:6]:
+        cleaned = pat.sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_PATTERNS[6].sub(lambda m: f"{m.group(1)}=[REDACTED]", cleaned)
+    return cleaned
+
+
+def log_security_event(event: str, **details: Any) -> None:
+    """Emit a structured, secret-redacted security warning event."""
+    safe_details = " ".join(
+        f"{k}={redact_secrets(str(v))[:200]!r}" for k, v in sorted(details.items())
+    )
+    SECURITY_LOGGER.warning("security_event=%s %s", event, safe_details)
+
+
+def generate_session_id() -> str:
+    """Generate an unguessable 96-bit CSPRNG session identifier."""
+    return secrets.token_hex(12)
+
+
+def validate_uploaded_files(
+    uploaded_docs: list[Any],
+    allowed_extensions: set[str] = ALLOWED_DOC_EXTENSIONS,
+    max_files: int = MAX_UPLOAD_FILES,
+    max_single_bytes: int = MAX_SINGLE_UPLOAD_BYTES,
+    max_total_bytes: int = MAX_TOTAL_UPLOAD_BYTES,
+) -> list[tuple[str, bytes]]:
+    """Validate uploaded documents server-side for count, extensions, duplicates, and byte limits."""
+    if not uploaded_docs:
+        log_security_event("blocked_upload", reason="empty")
+        raise ValueError("Upload at least one source document.")
+    if len(uploaded_docs) > max_files:
+        log_security_event("blocked_upload", reason="too_many_files", count=len(uploaded_docs))
+        raise ValueError(f"Too many uploaded files ({len(uploaded_docs)}). Maximum allowed is {max_files}.")
+
+    validated: list[tuple[str, bytes]] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for upload in uploaded_docs:
+        filename = safe_filename(upload.name)
+        ext = Path(filename).suffix.lower()
+        if ext not in allowed_extensions:
+            log_security_event("blocked_upload", reason="disallowed_extension", filename=filename, ext=ext)
+            raise ValueError(
+                f"Unsupported file type '{ext or 'none'}' for '{filename}'. "
+                f"Allowed: {', '.join(sorted(allowed_extensions))}."
+            )
+        if filename in seen:
+            log_security_event("blocked_upload", reason="duplicate_filename", filename=filename)
+            raise ValueError(f"Duplicate uploaded filename: {filename}")
+        raw = upload.getvalue()
+        size = len(raw)
+        if size == 0:
+            log_security_event("blocked_upload", reason="empty_file", filename=filename)
+            raise ValueError(f"Uploaded file '{filename}' is empty.")
+        if size > max_single_bytes:
+            log_security_event("blocked_upload", reason="file_too_large", filename=filename, size=size)
+            raise ValueError(
+                f"File '{filename}' ({size / (1024 * 1024):.1f} MB) exceeds the "
+                f"{max_single_bytes / (1024 * 1024):.0f} MB per-file limit."
+            )
+        total_bytes += size
+        if total_bytes > max_total_bytes:
+            log_security_event("blocked_upload", reason="total_too_large", total_bytes=total_bytes)
+            raise ValueError(
+                f"Total upload size exceeds the {max_total_bytes / (1024 * 1024):.0f} MB limit."
+            )
+        seen.add(filename)
+        validated.append((filename, raw))
+    return validated
 
 
 def safe_filename(name: str) -> str:
@@ -110,6 +213,7 @@ def validate_safe_path(
     resolved = Path(raw_path).expanduser().resolve()
     roots = [r.expanduser().resolve() for r in allowed_roots]
     if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
+        log_security_event("blocked_path", raw_path=raw_path)
         raise ValueError(f"Path '{raw_path}' is outside permitted directories.")
     if must_exist and not resolved.exists():
         raise FileNotFoundError(f"Path not found: {raw_path}")
@@ -137,12 +241,18 @@ def validate_endpoint_url(url: str, hosted: bool = False, resolve_dns: bool = Tr
     scheme = (parsed.scheme or "").lower()
     hostname = (parsed.hostname or "").strip().lower()
     if not hostname:
+        log_security_event("blocked_endpoint_url", url=cleaned, reason="missing_hostname")
         raise ValueError("Endpoint URL must include a valid hostname.")
+    if parsed.username or parsed.password:
+        log_security_event("blocked_endpoint_url", url=cleaned, reason="embedded_credentials")
+        raise ValueError("Endpoint URL must not contain embedded credentials.")
 
     if hosted:
         if scheme != "https":
+            log_security_event("blocked_endpoint_url", url=cleaned, reason="non_https")
             raise ValueError("Hosted mode requires an https:// endpoint URL.")
         if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith((".local", ".internal")):
+            log_security_event("blocked_endpoint_url", url=cleaned, reason="disallowed_host")
             raise ValueError(f"Host '{hostname}' is not permitted in hosted mode.")
         try:
             ip = ipaddress.ip_address(hostname)
@@ -150,6 +260,7 @@ def validate_endpoint_url(url: str, hosted: bool = False, resolve_dns: bool = Tr
             ip = None
         if ip is not None:
             if _is_disallowed_ip(ip):
+                log_security_event("blocked_endpoint_url", url=cleaned, reason="disallowed_ip")
                 raise ValueError(f"Private or loopback IP '{hostname}' is not permitted in hosted mode.")
         elif resolve_dns:
             try:
@@ -163,11 +274,13 @@ def validate_endpoint_url(url: str, hosted: bool = False, resolve_dns: bool = Tr
                 except ValueError:
                     continue
                 if _is_disallowed_ip(resolved_ip):
+                    log_security_event("blocked_endpoint_url", url=cleaned, reason="dns_disallowed_ip")
                     raise ValueError(
                         f"Host '{hostname}' resolved to disallowed address '{raw_addr}' in hosted mode."
                     )
     else:
         if scheme not in {"http", "https"}:
+            log_security_event("blocked_endpoint_url", url=cleaned, reason="invalid_scheme")
             raise ValueError("Endpoint URL must use http:// or https://.")
 
     return cleaned
@@ -273,15 +386,15 @@ def prune_old_sessions(sessions_root: Path, max_age_hours: float = 24.0) -> int:
 
 
 def format_exception_message(exc: BaseException) -> str:
-    """Return a non-empty, user-readable description of an exception."""
+    """Return a non-empty, secret-redacted, user-readable description of an exception."""
     msg = str(exc).strip()
     name = type(exc).__name__
     if msg:
-        return msg
+        return redact_secrets(msg)
     cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
     if cause is not None:
         cause_msg = str(cause).strip()
         if cause_msg:
-            return f"{name}: {cause_msg}"
+            return redact_secrets(f"{name}: {cause_msg}")
         return f"{name} (caused by {type(cause).__name__})"
     return name

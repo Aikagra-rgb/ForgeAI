@@ -21,6 +21,32 @@ from forgeai.schemas import CorpusManifest, DocProfile, DocumentChunk
 from forgeai.tools import detect_csv_delimiter
 
 SUPPORTED_EXTENSIONS = {".pdf", ".csv", ".tsv", ".txt", ".md", ".docx", ".xlsx", ".json"}
+_MAX_XML_MEMBER_BYTES = 15 * 1024 * 1024
+_MAX_ARCHIVE_XML_TOTAL_BYTES = 30 * 1024 * 1024
+_MAX_XLSX_SHEETS = 50
+_XML_ENTITY_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.I)
+
+
+def _safe_read_zip_xml(
+    zf: zipfile.ZipFile,
+    member_name: str,
+    remaining_budget: list[int],
+) -> ET.Element:
+    """Safely read and parse an XML member from a ZIP archive with size & entity-expansion guards."""
+    info = zf.getinfo(member_name)
+    if info.file_size > _MAX_XML_MEMBER_BYTES:
+        raise ValueError(f"XML member '{member_name}' exceeds safe uncompressed size limit.")
+    read_cap = min(_MAX_XML_MEMBER_BYTES, remaining_budget[0])
+    if read_cap <= 0:
+        raise ValueError("Archive exceeds safe uncompressed size limit.")
+    with zf.open(member_name) as member:
+        raw = member.read(read_cap + 1)
+    if len(raw) > read_cap:
+        raise ValueError(f"Archive member '{member_name}' exceeds safe uncompressed size limit.")
+    remaining_budget[0] -= len(raw)
+    if _XML_ENTITY_RE.search(raw):
+        raise ValueError(f"XML DOCTYPE/ENTITY declarations are disallowed in '{member_name}'.")
+    return ET.fromstring(raw)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -90,7 +116,7 @@ def _extract_docx_text(path: Path) -> str:
     with zipfile.ZipFile(path) as zf:
         if "word/document.xml" not in zf.namelist():
             return ""
-        root = ET.fromstring(zf.read("word/document.xml"))
+        root = _safe_read_zip_xml(zf, "word/document.xml", [_MAX_ARCHIVE_XML_TOTAL_BYTES])
 
     body = root.find(f"{w_ns}body")
     if body is None:
@@ -142,9 +168,10 @@ def _extract_xlsx_sheets(path: Path) -> list[tuple[str, list[str], list[dict[str
     """Extract sheets as (sheet_name, columns, rows) from a .xlsx file using stdlib zipfile + XML."""
     with zipfile.ZipFile(path) as zf:
         names = set(zf.namelist())
+        xml_budget = [_MAX_ARCHIVE_XML_TOTAL_BYTES]
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = _safe_read_zip_xml(zf, "xl/sharedStrings.xml", xml_budget)
             for si in ss_root:
                 if si.tag.endswith("}si") or si.tag == "si":
                     txt = "".join(
@@ -156,13 +183,13 @@ def _extract_xlsx_sheets(path: Path) -> list[tuple[str, list[str], list[dict[str
 
         sheet_targets: list[tuple[str, str]] = []
         if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
-            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rels_root = _safe_read_zip_xml(zf, "xl/_rels/workbook.xml.rels", xml_budget)
             rel_map = {
                 el.attrib.get("Id", ""): el.attrib.get("Target", "").lstrip("/")
                 for el in rels_root
                 if el.attrib.get("Id")
             }
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_root = _safe_read_zip_xml(zf, "xl/workbook.xml", xml_budget)
             for el in wb_root.iter():
                 if el.tag.endswith("}sheet") or el.tag == "sheet":
                     sname = el.attrib.get("name", "Sheet")
@@ -181,8 +208,8 @@ def _extract_xlsx_sheets(path: Path) -> list[tuple[str, list[str], list[dict[str
                 sheet_targets.append((Path(ws).stem, ws))
 
         sheets_out: list[tuple[str, list[str], list[dict[str, str]]]] = []
-        for sname, target in sheet_targets:
-            ws_root = ET.fromstring(zf.read(target))
+        for sname, target in sheet_targets[:_MAX_XLSX_SHEETS]:
+            ws_root = _safe_read_zip_xml(zf, target, xml_budget)
             raw_rows: list[list[str]] = []
             for row_el in ws_root.iter():
                 if not (row_el.tag.endswith("}row") or row_el.tag == "row"):

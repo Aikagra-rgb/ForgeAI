@@ -62,9 +62,13 @@ def tool_calculator(expression: str, **_kwargs: Any) -> str:
     """Safely evaluate an arithmetic expression."""
     try:
         cleaned = expression.strip().replace("$", "")
+        if len(cleaned) > 256:
+            return "Calculator error: expression exceeds maximum length (256 characters)."
         cleaned = re.sub(r"(?<=\d),(?=\d)", "", cleaned)
         cleaned = re.sub(r"(\d+(?:\.\d+)?)\s*%(?!\s*[\d.(a-zA-Z_])", r"(\1/100)", cleaned)
         tree = ast.parse(cleaned, mode="eval")
+        if sum(1 for _ in ast.walk(tree)) > 100:
+            return "Calculator error: expression exceeds maximum complexity (100 AST nodes)."
         result = _eval_ast(tree)
         if result.is_integer():
             return str(int(result))
