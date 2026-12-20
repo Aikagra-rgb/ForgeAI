@@ -173,9 +173,19 @@ def main() -> None:
                 else f"./output/review_run_{st.session_state.session_id}"
             )
         output_dir = st.text_input("Output artifacts folder", key="build_output_dir")
-        col_opt1, col_opt2 = st.columns(2)
+        col_opt1, col_opt2, col_opt3 = st.columns(3)
         tournament = col_opt1.checkbox("Run Prompt Tournament", value=False)
         interactive_intake = col_opt2.checkbox("Ask clarifying questions first (≤5)", value=False)
+        max_iterations = int(
+            col_opt3.number_input(
+                "Max optimization iterations",
+                min_value=1,
+                max_value=5,
+                value=1 if hosted_mode else 3,
+                step=1,
+                help="1 is recommended on Streamlit Cloud to finish reliably within hosted limits; 3 is default locally.",
+            )
+        )
 
         if "factory_finished" not in st.session_state:
             st.session_state.factory_finished = None
@@ -382,7 +392,8 @@ def main() -> None:
                     st.session_state.session_builds_count = builds_count + 1
                     cfg, scorecard, report_path = run_factory(
                         brief=inputs["brief"], docs_dir=inputs["docs_dir"], output_dir=inputs["output_dir"],
-                        unattended=True, tournament=tournament, requirements_override=approved,
+                        unattended=True, tournament=tournament, max_iterations=max_iterations,
+                        requirements_override=approved,
                         llm=_make_llm_client(),
                         progress_bar_fn=_update_build_progress,
                     )

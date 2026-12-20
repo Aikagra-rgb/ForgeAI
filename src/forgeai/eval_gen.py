@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import random
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Optional
 
 from pydantic import BaseModel, Field
@@ -332,45 +332,26 @@ def _generate_eval_set_from_chunks(
         )
 
     if workers > 1:
+        ordered_ans: list[Optional[EvalCase]] = [None] * len(sampled)
+        done_ans = 0
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            cases.extend(pool.map(_build_answerable, enumerate(sampled, start=1)))
+            ans_futs = {
+                pool.submit(_build_answerable, item): idx
+                for idx, item in enumerate(enumerate(sampled, start=1))
+            }
+            for fut in as_completed(ans_futs):
+                idx = ans_futs[fut]
+                ordered_ans[idx] = fut.result()
+                done_ans += 1
+                emit(
+                    0.05 + 0.28 * (done_ans / max(1, len(sampled))),
+                    f"Generating answerable case {done_ans}/{len(sampled)}...",
+                )
+        cases.extend(c for c in ordered_ans if c is not None)
     else:
         cases.extend(_build_answerable(item) for item in enumerate(sampled, start=1))
 
-    # 2. Out-of-scope refusal cases
-    emit(0.35, "Generating refusal, multi-doc, ambiguous & tool cases...")
-    refusal_parsed = llm.structured_chat(
-        messages=[
-            {"role": "system", "content": REFUSAL_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"Agent Scope: {requirements.scope}\n"
-                    f"Must-Answer Topics (DO NOT put in refusal questions): {requirements.must_answer_topics}\n"
-                    f"Tool-Supported Capabilities (DO NOT put in refusal questions): {requirements.tool_supported_capabilities}\n"
-                    f"Must-Refuse Topics: {requirements.must_refuse_topics}\n"
-                    f"Generate {n_refusal} distinct out-of-scope questions."
-                ),
-            },
-        ],
-        response_model=_RefusalList,
-        temperature=0.3,
-    )
-    for i, q in enumerate(refusal_parsed.questions[:n_refusal], start=1):
-        cases.append(
-            EvalCase(
-                id=f"ref_{i:02d}",
-                category="refusal",
-                question=q,
-                expected_source_docs=[],
-                expected_facts=["Politely refuse or state that the topic is out of scope / unsupported."],
-                should_refuse=True,
-                source_chunk_ids=[],
-                rationale="Out-of-scope / unsupported topic refusal check",
-            )
-        )
-
-    # 3. Multi-doc synthesis edge cases
+    # Build multi-doc pairs and ambiguous chunks upfront so parallel mode runs one wave
     by_file: dict[str, list[DocumentChunk]] = {}
     for c in chunks:
         by_file.setdefault(c.filename, []).append(c)
@@ -384,10 +365,42 @@ def _generate_eval_set_from_chunks(
             c1 = rng.choice(by_file[f1])
             c2 = rng.choice(by_file[f2])
         else:
-            pool = by_file[files[0]]
-            c1 = pool[0]
-            c2 = pool[-1]
+            pool_docs = by_file[files[0]]
+            c1 = pool_docs[0]
+            c2 = pool_docs[-1]
         multi_pairs.append((i, c1, c2))
+
+    def _build_refusals() -> list[EvalCase]:
+        refusal_parsed = llm.structured_chat(
+            messages=[
+                {"role": "system", "content": REFUSAL_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Agent Scope: {requirements.scope}\n"
+                        f"Must-Answer Topics (DO NOT put in refusal questions): {requirements.must_answer_topics}\n"
+                        f"Tool-Supported Capabilities (DO NOT put in refusal questions): {requirements.tool_supported_capabilities}\n"
+                        f"Must-Refuse Topics: {requirements.must_refuse_topics}\n"
+                        f"Generate {n_refusal} distinct out-of-scope questions."
+                    ),
+                },
+            ],
+            response_model=_RefusalList,
+            temperature=0.3,
+        )
+        return [
+            EvalCase(
+                id=f"ref_{i:02d}",
+                category="refusal",
+                question=q,
+                expected_source_docs=[],
+                expected_facts=["Politely refuse or state that the topic is out of scope / unsupported."],
+                should_refuse=True,
+                source_chunk_ids=[],
+                rationale="Out-of-scope / unsupported topic refusal check",
+            )
+            for i, q in enumerate(refusal_parsed.questions[:n_refusal], start=1)
+        ]
 
     def _build_multi(item: tuple[int, DocumentChunk, DocumentChunk]) -> EvalCase:
         i, c1, c2 = item
@@ -416,13 +429,6 @@ def _generate_eval_set_from_chunks(
             rationale=qa.rationale or f"Cross-document synthesis ({c1.filename} + {c2.filename})",
         )
 
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            cases.extend(pool.map(_build_multi, multi_pairs))
-    else:
-        cases.extend(_build_multi(item) for item in multi_pairs)
-
-    # 4. Ambiguous phrasing edge cases
     amb_chunks = _sample_chunks_balanced(chunks, n_ambiguous, seed=seed + 2)
 
     def _build_ambiguous(item: tuple[int, DocumentChunk]) -> EvalCase:
@@ -452,15 +458,48 @@ def _generate_eval_set_from_chunks(
             rationale=qa.rationale or "Ambiguous/underspecified query handling",
         )
 
+    emit(0.35, "Generating refusal, multi-doc, ambiguous & tool cases...")
     if workers > 1:
+        refusal_cases: list[EvalCase] = []
+        multi_cases: list[Optional[EvalCase]] = [None] * len(multi_pairs)
+        amb_cases: list[Optional[EvalCase]] = [None] * len(amb_chunks)
+        tool_cases: list[EvalCase] = []
+        wave_total = 1 + len(multi_pairs) + len(amb_chunks) + (1 if selected_tools else 0)
+        wave_done = 0
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            cases.extend(pool.map(_build_ambiguous, enumerate(amb_chunks, start=1)))
+            futs: dict[object, tuple[str, int]] = {pool.submit(_build_refusals): ("refusal", 0)}
+            for idx, pair in enumerate(multi_pairs):
+                futs[pool.submit(_build_multi, pair)] = ("multi", idx)
+            for idx, item in enumerate(enumerate(amb_chunks, start=1)):
+                futs[pool.submit(_build_ambiguous, item)] = ("amb", idx)
+            if selected_tools:
+                futs[pool.submit(_generate_tool_use_cases, chunks, selected_tools, llm, seed)] = ("tool", 0)
+            for fut in as_completed(futs):  # type: ignore[arg-type]
+                kind, idx = futs[fut]
+                res = fut.result()
+                if kind == "refusal":
+                    refusal_cases = res
+                elif kind == "multi":
+                    multi_cases[idx] = res
+                elif kind == "amb":
+                    amb_cases[idx] = res
+                elif kind == "tool":
+                    tool_cases = res
+                wave_done += 1
+                emit(
+                    0.35 + 0.18 * (wave_done / max(1, wave_total)),
+                    f"Generating refusal, multi-doc, ambiguous & tool cases ({wave_done}/{wave_total})...",
+                )
+        cases.extend(refusal_cases)
+        cases.extend(c for c in multi_cases if c is not None)
+        cases.extend(c for c in amb_cases if c is not None)
+        cases.extend(tool_cases)
     else:
+        cases.extend(_build_refusals())
+        cases.extend(_build_multi(item) for item in multi_pairs)
         cases.extend(_build_ambiguous(item) for item in enumerate(amb_chunks, start=1))
-
-    # 5. Targeted tool-use cases (when tools are attached)
-    if selected_tools:
-        cases.extend(_generate_tool_use_cases(chunks, selected_tools, llm, seed=seed))
+        if selected_tools:
+            cases.extend(_generate_tool_use_cases(chunks, selected_tools, llm, seed=seed))
 
     return EvalSet(agent_name=requirements.agent_name, cases=cases)
 
@@ -753,26 +792,39 @@ def validate_eval_set(
     workers = _resolve_concurrency(max_workers)
 
     refusal_replacements: dict[str, EvalCase] = {}
-    if requirements is not None:
-        refusal_cases = [c for c in eval_set.cases if c.should_refuse]
-        refusal_replacements = _validate_refusal_cases(refusal_cases, requirements, judge_llm)
-
+    refusal_cases = [c for c in eval_set.cases if c.should_refuse] if requirements is not None else []
     non_refusal_cases = [c for c in eval_set.cases if not c.should_refuse]
+
     if workers > 1 and len(non_refusal_cases) > 1:
+        total_val = len(non_refusal_cases) + (1 if refusal_cases else 0)
+        done_val = 0
+        non_refusal_by_id: dict[str, tuple[EvalCase, EvalCaseValidation, int, int, int, int, int]] = {}
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            non_refusal_results = list(
-                pool.map(
-                    lambda c: _validate_single_case(c, chunks_by_id, judge_llm, llm, requirements),
-                    non_refusal_cases,
+            futs: dict[object, tuple[str, str]] = {}
+            if refusal_cases and requirements is not None:
+                futs[pool.submit(_validate_refusal_cases, refusal_cases, requirements, judge_llm)] = ("refusal", "")
+            for c in non_refusal_cases:
+                futs[pool.submit(_validate_single_case, c, chunks_by_id, judge_llm, llm, requirements)] = ("case", c.id)
+            for fut in as_completed(futs):  # type: ignore[arg-type]
+                kind, cid = futs[fut]
+                res = fut.result()
+                if kind == "refusal":
+                    refusal_replacements = res
+                else:
+                    non_refusal_by_id[cid] = res
+                done_val += 1
+                emit(
+                    0.55 + 0.42 * (done_val / max(1, total_val)),
+                    f"Validating eval cases ({done_val}/{total_val})...",
                 )
-            )
     else:
+        if refusal_cases and requirements is not None:
+            refusal_replacements = _validate_refusal_cases(refusal_cases, requirements, judge_llm)
         non_refusal_results = [
             _validate_single_case(c, chunks_by_id, judge_llm, llm, requirements)
             for c in non_refusal_cases
         ]
-
-    non_refusal_by_id = {res[0].id: res for res in non_refusal_results}
+        non_refusal_by_id = {res[0].id: res for res in non_refusal_results}
     validated_cases: list[EvalCase] = []
     case_details: list[EvalCaseValidation] = []
     total_non_refusal = 0

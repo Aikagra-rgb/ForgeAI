@@ -1780,3 +1780,205 @@ def test_evaluate_agent_on_case_runs_on_main_thread_and_preserves_order(tmp_path
     assert callback_tids == [main_tid] * 4
     assert callback_counts == [1, 2, 3, 4]
     assert [r.case_id for r in results] == ["c1", "c2", "c3", "c4"]
+
+
+def test_optimizer_reuses_retrieval_index_and_eval_gen_main_thread_progress(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from forgeai.eval_gen import generate_and_validate_eval_set
+    from forgeai.llm import LLMClient
+    from forgeai.optimizer import run_optimization_loop
+    from forgeai.schemas import (
+        AgentConfig,
+        EvalCase,
+        EvalSet,
+        FactCheck,
+        FactValidationResult,
+        OutputContract,
+        RetrievalConfig,
+        RunBudget,
+        SystemPromptSections,
+    )
+
+    (tmp_path / "a.md").write_text("# Section A\nAlpha policy value is 42.", encoding="utf-8")
+    (tmp_path / "b.md").write_text("# Section B\nBeta fee is 100.", encoding="utf-8")
+
+    # 1. Verify run_optimization_loop caches retrieval index when chunk_size/overlap stay constant
+    # and rebuilds once when retrieval_config changes.
+    import forgeai.optimizer as opt_mod
+
+    orig_chunk_corpus = opt_mod.chunk_corpus
+    chunk_calls: list[tuple[int, int]] = []
+
+    def _counting_chunk_corpus(docs_dir: str, chunk_size: int = 650, chunk_overlap: int = 120):
+        chunk_calls.append((chunk_size, chunk_overlap))
+        return orig_chunk_corpus(docs_dir, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+
+    monkeypatch.setattr(opt_mod, "chunk_corpus", _counting_chunk_corpus)
+
+    cfg = AgentConfig(
+        agent_name="CacheOpt",
+        description="Index reuse test",
+        system_prompt=SystemPromptSections(role="r", instructions="orig", guardrails="g", refusal_policy="p"),
+        retrieval_config=RetrievalConfig(chunk_size=500, chunk_overlap=50, top_k=3),
+        output_contract=OutputContract(),
+    )
+    eval_set = EvalSet(
+        agent_name="CacheOpt",
+        cases=[
+            EvalCase(
+                id="c1",
+                category="answerable",
+                question="What is alpha policy value?",
+                expected_source_docs=["a.md"],
+                expected_facts=["42"],
+            )
+        ],
+    )
+
+    class _OptMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+            self.patched = False
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            if self.patched:
+                return SimpleNamespace(content="42 [Source: a.md]", tool_calls=None), 10, 1.0
+            return SimpleNamespace(content="unknown [Source: a.md]", tool_calls=None), 10, 1.0
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            name = response_model.__name__
+            if name == "_PromptSectionPatch":
+                self.patched = True
+                return response_model.model_validate({"updated_text": "patched", "reason": "fix"})
+            if name == "_JudgeRubricOutput":
+                return response_model.model_validate(
+                    {
+                        "refused": False,
+                        "fact_checks": [FactCheck(fact="42", present=self.patched)],
+                        "grounded": True,
+                        "ungrounded_claim": "",
+                    }
+                )
+            raise ValueError(name)
+
+    final_cfg, sc = run_optimization_loop(cfg, eval_set, str(tmp_path), _OptMockLLM(), max_iterations=2)
+    assert final_cfg.system_prompt.instructions == "patched"
+    assert sc.final_pass_rate == 1.0
+    assert chunk_calls == [(500, 50)]
+
+    # Now simulate a retrieval_miss patch that bumps chunk_size -> should rebuild once
+    chunk_calls.clear()
+
+    class _MissMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+
+        def chat(self, messages, temperature=0.2, tools=None, json_mode=False, max_tokens=2048):
+            return SimpleNamespace(content="answer", tool_calls=None), 10, 1.0
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            return response_model.model_validate(
+                {
+                    "refused": False,
+                    "fact_checks": [FactCheck(fact="42", present=False)],
+                    "grounded": True,
+                    "ungrounded_claim": "",
+                }
+            )
+
+    miss_eval = EvalSet(
+        agent_name="CacheOpt",
+        cases=[
+            EvalCase(
+                id="c_miss",
+                category="answerable",
+                question="What is beta?",
+                expected_source_docs=["nonexistent.md"],
+                expected_facts=["42"],
+            )
+        ],
+    )
+    run_optimization_loop(cfg, miss_eval, str(tmp_path), _MissMockLLM(), max_iterations=1)
+    assert len(chunk_calls) == 2
+    assert chunk_calls[0] == (500, 50)
+    assert chunk_calls[1] == (650, 50)
+
+    # 2. Verify generate_and_validate_eval_set with max_workers=4 invokes progress_cb on main thread
+    # and preserves category order (answerable, refusal, edge_multi_doc, edge_ambiguous, tool_use).
+    class _EvalGenMockLLM(LLMClient):
+        def __init__(self) -> None:
+            self.client = None  # type: ignore[assignment]
+            self.budget = RunBudget()
+            self.enforce_budget = False
+
+        def structured_chat(self, messages, response_model, temperature=0.0, max_retries=2):
+            name = response_model.__name__
+            if name == "_SingleQA":
+                return response_model.model_validate(
+                    {"question": "What is the value?", "expected_facts": ["Alpha policy value is 42."], "rationale": "r"}
+                )
+            if name == "_RefusalList":
+                return response_model.model_validate(
+                    {"questions": [f"Out of scope {i}?" for i in range(1, 6)]}
+                )
+            if name == "_RefusalValidityBatch":
+                return response_model.model_validate(
+                    {
+                        "results": [
+                            {"question": f"Out of scope {i}?", "truly_out_of_scope": True, "reason": "ok"}
+                            for i in range(1, 6)
+                        ]
+                    }
+                )
+            if name == "_FactSupportBatch":
+                return response_model.model_validate(
+                    {
+                        "results": [
+                            FactValidationResult(fact="Alpha policy value is 42.", supported=True, answers_question=True)
+                        ]
+                    }
+                )
+            raise ValueError(name)
+
+    req = RequirementsDoc(
+        brief="Answer lab policy and compute fees.",
+        agent_name="OrderBot",
+        scope="Lab policy",
+        audience="Users",
+        tone="Clear",
+        must_answer_topics=["Alpha policy"],
+    )
+    main_tid = threading.current_thread().ident
+    cb_tids: list[int | None] = []
+    cb_msgs: list[str] = []
+
+    def _on_prog(frac: float, msg: str) -> None:
+        cb_tids.append(threading.current_thread().ident)
+        cb_msgs.append(msg)
+
+    val_set, _, _ = generate_and_validate_eval_set(
+        requirements=req,
+        docs_dir=str(tmp_path),
+        llm=_EvalGenMockLLM(),
+        min_cases=20,
+        selected_tools=["current_date"],
+        max_workers=4,
+        progress_cb=_on_prog,
+    )
+    assert cb_tids and all(tid == main_tid for tid in cb_tids)
+    assert any("Generating answerable case" in m for m in cb_msgs)
+    assert any("Validating eval cases" in m for m in cb_msgs)
+    cats = [c.category for c in val_set.cases]
+    assert cats[:10] == ["answerable"] * 10
+    assert cats[10:15] == ["refusal"] * 5
+    assert cats[15:18] == ["edge_multi_doc"] * 3
+    assert cats[18:20] == ["edge_ambiguous"] * 2
+    assert cats[20:] == ["tool_use"]

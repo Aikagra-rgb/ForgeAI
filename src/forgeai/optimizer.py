@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 from collections import Counter
@@ -10,11 +11,13 @@ from typing import Callable, Optional
 
 from pydantic import BaseModel
 
+from forgeai.ingestion import HybridRetriever, chunk_corpus
 from forgeai.judge import judge_case
 from forgeai.llm import BudgetExceededError, LLMClient, make_judge_client
 from forgeai.runner import GenericAgentRunner
 from forgeai.schemas import (
     AgentConfig,
+    DocumentChunk,
     EvalCase,
     EvalSet,
     IterationDiff,
@@ -36,9 +39,17 @@ def evaluate_agent(
     llm: LLMClient,
     on_case: Optional[Callable[[int, int, str], None]] = None,
     max_workers: Optional[int] = None,
+    chunks: Optional[list[DocumentChunk]] = None,
+    retriever: Optional[HybridRetriever] = None,
 ) -> list[JudgeResult]:
     """Run GenericAgentRunner on every EvalCase and grade with the Hybrid Judge."""
-    runner = GenericAgentRunner(config=config, docs_dir=docs_dir, llm=llm)
+    runner = GenericAgentRunner(
+        config=config,
+        docs_dir=docs_dir,
+        llm=llm,
+        chunks=chunks,
+        retriever=retriever,
+    )
     judge_llm = make_judge_client(llm)
     workers = max(1, max_workers if max_workers is not None else int(os.getenv("FORGEAI_CONCURRENCY", "1")))
     total = len(eval_set.cases)
@@ -232,17 +243,53 @@ def run_optimization_loop(
     """Run up to max_iterations of targeted critic-optimizer improvements with holdout guarding."""
     emit = progress_cb or (lambda pct, msg: None)
     train_ids, holdout_ids = _split_train_holdout_ids(eval_set.cases, holdout_fraction)
+    supports_cached_index = "chunks" in inspect.signature(evaluate_agent).parameters
+    index_cache: dict[tuple[int, int], tuple[Optional[list[DocumentChunk]], Optional[HybridRetriever]]] = {}
+
+    def _get_index(cfg: AgentConfig) -> tuple[Optional[list[DocumentChunk]], Optional[HybridRetriever]]:
+        if not supports_cached_index:
+            return None, None
+        key = (cfg.retrieval_config.chunk_size, cfg.retrieval_config.chunk_overlap)
+        if key not in index_cache:
+            try:
+                loaded_chunks = chunk_corpus(docs_dir, chunk_size=key[0], chunk_overlap=key[1])
+                index_cache[key] = (loaded_chunks, HybridRetriever(loaded_chunks))
+            except Exception:
+                index_cache[key] = (None, None)
+        return index_cache[key]
+
+    def _eval_cfg(
+        cfg: AgentConfig,
+        on_case: Callable[[int, int, str], None],
+    ) -> list[JudgeResult]:
+        if supports_cached_index:
+            cached_chunks, cached_retriever = _get_index(cfg)
+            return evaluate_agent(
+                cfg,
+                eval_set,
+                docs_dir,
+                llm,
+                on_case=on_case,
+                max_workers=max_workers,
+                chunks=cached_chunks,
+                retriever=cached_retriever,
+            )
+        return evaluate_agent(
+            cfg,
+            eval_set,
+            docs_dir,
+            llm,
+            on_case=on_case,
+            max_workers=max_workers,
+        )
+
     current_config = initial_config
-    current_results = evaluate_agent(
+    current_results = _eval_cfg(
         current_config,
-        eval_set,
-        docs_dir,
-        llm,
         on_case=lambda i, n, cid: emit(
             0.35 * (i / max(1, n)),
             f"Baseline evaluation: case {i}/{n} ({cid})",
         ),
-        max_workers=max_workers,
     )
     initial_rate = _pass_rate(current_results)
     emit(0.38, f"Baseline evaluation finished: {initial_rate:.1%} pass rate")
@@ -278,16 +325,12 @@ def run_optimization_loop(
             candidate_config, diffs = _apply_targeted_patch(
                 current_config, dominant_cat, [r for r in train_failed if r.case_id in addressed_ids], eval_set, llm
             )
-            candidate_results = evaluate_agent(
+            candidate_results = _eval_cfg(
                 candidate_config,
-                eval_set,
-                docs_dir,
-                llm,
                 on_case=lambda i, n, cid, _s=slot_start, _sp=slot_span, _it=it: emit(
                     _s + _sp * (0.15 + 0.85 * (i / max(1, n))),
                     f"Iteration {_it}/{max_iterations} re-evaluation: case {i}/{n} ({cid})",
                 ),
-                max_workers=max_workers,
             )
         except BudgetExceededError:
             break
